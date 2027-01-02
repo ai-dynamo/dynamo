@@ -1751,3 +1751,178 @@ async def test_data_url_leaves_the_loop_only_when_large() -> None:
     for small_thread, large_thread in seen.values():
         assert small_thread == caller_thread
         assert large_thread.startswith("mm-data-url")
+
+
+# --- Refcounted _inflight cancellation & fail-fast batch ---
+
+
+async def test_cancelling_last_waiter_cancels_inflight_fetch(
+    loader: ImageLoader,
+) -> None:
+    """Cancelling the sole waiter cancels the underlying fetch and clears _inflight."""
+    url = "https://example.com/sole-waiter.png"
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    calls = 0
+
+    async def fake_fetch(req_url, timeout, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        return PNG_BYTES
+
+    with patch(_FETCH_BYTES_PATH, side_effect=fake_fetch):
+        waiter = asyncio.create_task(loader.load_image(url))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        waiter.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        await asyncio.wait_for(cancelled.wait(), timeout=1.0)
+        assert url not in loader._inflight
+        assert not loader._inflight_waiters
+
+        # A follow-up request starts a fresh fetch cleanly.
+        image = await loader.load_image(url)
+        assert isinstance(image, Image.Image)
+        assert calls == 2
+
+
+async def test_cancelling_all_shared_waiters_cancels_inflight_fetch(
+    loader: ImageLoader,
+) -> None:
+    """Shared fetch survives one waiter cancelling, then cancels once all waiters leave."""
+    url = "https://example.com/shared-waiters.png"
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    second_started = asyncio.Event()
+    release_second = asyncio.Event()
+    calls = 0
+
+    async def fake_fetch(req_url, timeout, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        second_started.set()
+        await release_second.wait()
+        return PNG_BYTES
+
+    with patch(_FETCH_BYTES_PATH, side_effect=fake_fetch):
+        waiter_a = asyncio.create_task(loader.load_image(url))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        waiter_b = asyncio.create_task(loader.load_image(url))
+        await asyncio.sleep(0)
+
+        waiter_a.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter_a
+        await asyncio.sleep(0)
+        assert not cancelled.is_set()
+
+        waiter_b.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter_b
+
+        # Immediately launch a replacement before/as task 1 unwinds to ensure
+        # task 1's finally block cannot evict task 2 from _inflight.
+        waiter_c = asyncio.create_task(loader.load_image(url))
+        await asyncio.wait_for(cancelled.wait(), timeout=1.0)
+        await asyncio.wait_for(second_started.wait(), timeout=1.0)
+        assert url in loader._inflight
+        release_second.set()
+
+        image = await waiter_c
+        assert isinstance(image, Image.Image)
+        assert url not in loader._inflight
+        assert not loader._inflight_waiters
+
+
+async def test_load_image_batch_cancels_pending_unshared_fetches_on_first_error(
+    loader: ImageLoader,
+) -> None:
+    """When one URL in a batch fails, pending unshared fetches are cancelled right away."""
+    slow_url = "https://example.com/slow.png"
+    bad_url = "https://example.com/bad.png"
+    slow_started = asyncio.Event()
+    slow_cancelled = asyncio.Event()
+
+    async def fake_fetch(req_url, timeout, **kwargs):
+        if req_url == slow_url:
+            slow_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                slow_cancelled.set()
+                raise
+        await asyncio.wait_for(slow_started.wait(), timeout=1.0)
+        raise HttpStatusError(404, "Not Found", req_url)
+
+    with patch(_FETCH_BYTES_PATH, side_effect=fake_fetch):
+        with pytest.raises(HttpStatusError):
+            await asyncio.wait_for(
+                loader.load_image_batch(
+                    [{URL_VARIANT_KEY: slow_url}, {URL_VARIANT_KEY: bad_url}]
+                ),
+                timeout=1.0,
+            )
+
+    await asyncio.wait_for(slow_cancelled.wait(), timeout=1.0)
+    assert slow_url not in loader._inflight
+    assert not loader._inflight_waiters
+
+
+async def test_load_image_batch_failure_preserves_shared_fetch_for_other_caller(
+    loader: ImageLoader,
+) -> None:
+    """Failing fast in one batch must not cancel a URL another live caller is awaiting."""
+    shared_url = "https://example.com/shared-live.png"
+    bad_url = "https://example.com/bad-sibling.png"
+    shared_started = asyncio.Event()
+    release_shared = asyncio.Event()
+    shared_cancelled = False
+
+    async def fake_fetch(req_url, timeout, **kwargs):
+        nonlocal shared_cancelled
+        if req_url == shared_url:
+            shared_started.set()
+            try:
+                await release_shared.wait()
+            except asyncio.CancelledError:
+                shared_cancelled = True
+                raise
+            return PNG_BYTES
+        await asyncio.wait_for(shared_started.wait(), timeout=1.0)
+        raise HttpStatusError(415, "Unsupported Media Type", req_url)
+
+    with patch(_FETCH_BYTES_PATH, side_effect=fake_fetch):
+        live_caller = asyncio.create_task(loader.load_image(shared_url))
+        await asyncio.wait_for(shared_started.wait(), timeout=1.0)
+
+        with pytest.raises(HttpStatusError) as exc_info:
+            await asyncio.wait_for(
+                loader.load_image_batch(
+                    [{URL_VARIANT_KEY: shared_url}, {URL_VARIANT_KEY: bad_url}]
+                ),
+                timeout=1.0,
+            )
+        assert exc_info.value.status == 415
+        assert not shared_cancelled
+
+        release_shared.set()
+        image = await asyncio.wait_for(live_caller, timeout=1.0)
+        assert isinstance(image, Image.Image)
+        assert not loader._inflight
+        assert not loader._inflight_waiters
