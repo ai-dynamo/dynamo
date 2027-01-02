@@ -45,6 +45,19 @@ Hardware-specific deployment templates for Intel GPUs using Kubernetes Dynamic R
 
 See the [XPU deployment README](./xpu/README.md) for detailed prerequisites and usage instructions.
 
+### Monitored deployment by zone
+
+The [renderer](monitor_domains/render.py) deploys one fixed scorer per Kubernetes zone. PD workers hand off only within their zone. Use the [per-request pool](#per-request-scorer-pool) to select scorers independently of worker placement. Install PyYAML and create [`hf-token-secret`](#3-deploy) in your namespace. Run from this directory with a monitor-enabled image and matching model and probe.
+
+```bash
+python3 monitor_domains/render.py --image "$IMAGE" --probe "$PROBE" \
+  --model "$MODEL" --domains zone-a zone-b --mode disagg > monitored.json
+kubectl -n "$NAMESPACE" apply -f monitored.json
+kubectl -n "$NAMESPACE" get pods -l sglang-monitor-pool -L topology.kubernetes.io/zone
+```
+
+Use `--mode agg` for combined workers. For PD, keep a ready scorer and decoder in each zone receiving prefills. Drain before removing the last decoder or replacing the scorer. After scorer history loss, clear the zone’s local and external KV before resuming. Mooncake’s `extra_backend_tag` defaults to the zone owner and must match it if set.
+
 ### Gateway API Inference Extension
 
 [gaie/agg.yaml](gaie/agg.yaml) uses a native Dynamo EPP and a direct-mode frontend sidecar
