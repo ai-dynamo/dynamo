@@ -1783,16 +1783,36 @@ impl DistributedRuntime {
             let callback = Arc::clone(&callback);
             let locals = Arc::clone(&locals);
             Box::pin(async move {
-                let future = Python::attach(|py| {
-                    let request = pythonize::pythonize(py, &request)?;
-                    let coroutine = callback.call1(py, (request,))?;
-                    pyo3_async_runtimes::into_future_with_locals(&locals, coroutine.into_bound(py))
-                })?;
-                let result = future.await?;
-                Python::attach(|py| {
-                    pythonize::depythonize::<rs::engine_routes::EngineHttpResponse>(result.bind(py))
-                        .map_err(anyhow::Error::from)
+                let future = tokio::task::spawn_blocking(move || {
+                    Python::attach(|py| {
+                        let request = pythonize::pythonize(py, &request)?;
+                        let coroutine = callback.call1(py, (request,))?;
+                        pyo3_async_runtimes::into_future_with_locals(
+                            &locals,
+                            coroutine.into_bound(py),
+                        )
+                    })
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))
                 })
+                .await??;
+                let result = match future.await {
+                    Ok(result) => result,
+                    Err(e) => {
+                        return Err(tokio::task::spawn_blocking(move || {
+                            anyhow::anyhow!(e.to_string())
+                        })
+                        .await?);
+                    }
+                };
+                tokio::task::spawn_blocking(move || {
+                    Python::attach(|py| {
+                        pythonize::depythonize::<rs::engine_routes::EngineHttpResponse>(
+                            result.bind(py),
+                        )
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))
+                    })
+                })
+                .await?
             })
         });
         self.inner
@@ -1841,38 +1861,42 @@ impl DistributedRuntime {
 
                 // Return a boxed future
                 Box::pin(async move {
-                    // Acquire GIL to call Python callback and convert coroutine to future
-                    let py_future = Python::attach(|py| {
-                        // Convert body to Python dict
-                        let py_body = pythonize::pythonize(py, &body).map_err(|e| {
-                            anyhow::anyhow!("Failed to convert request body to Python: {}", e)
-                        })?;
-
-                        // Call Python async function to get a coroutine
-                        let coroutine = callback.call1(py, (py_body,)).map_err(|e| {
-                            anyhow::anyhow!("Failed to call Python callback: {}", e)
-                        })?;
-
-                        // Use the TaskLocals captured at registration time
-                        pyo3_async_runtimes::into_future_with_locals(
-                            &locals,
-                            coroutine.into_bound(py),
-                        )
-                        .map_err(|e| {
-                            anyhow::anyhow!("Failed to convert coroutine to future: {}", e)
+                    let py_future = tokio::task::spawn_blocking(move || {
+                        Python::attach(|py| {
+                            let py_body = pythonize::pythonize(py, &body).map_err(|e| {
+                                anyhow::anyhow!("Failed to convert request body to Python: {}", e)
+                            })?;
+                            let coroutine = callback.call1(py, (py_body,)).map_err(|e| {
+                                anyhow::anyhow!("Failed to call Python callback: {}", e)
+                            })?;
+                            pyo3_async_runtimes::into_future_with_locals(
+                                &locals,
+                                coroutine.into_bound(py),
+                            )
+                            .map_err(|e| {
+                                anyhow::anyhow!("Failed to convert coroutine to future: {}", e)
+                            })
                         })
-                    })?;
-
-                    // Await the Python coroutine (GIL is released during await)
-                    let py_result = py_future
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Python callback failed: {}", e))?;
-
-                    // Convert result back to serde_json::Value
-                    Python::attach(|py| {
-                        pythonize::depythonize::<serde_json::Value>(py_result.bind(py))
-                            .map_err(|e| anyhow::anyhow!("Failed to serialize response: {}", e))
                     })
+                    .await??;
+
+                    let py_result = match py_future.await {
+                        Ok(result) => result,
+                        Err(e) => {
+                            return Err(tokio::task::spawn_blocking(move || {
+                                anyhow::anyhow!("Python callback failed: {}", e)
+                            })
+                            .await?);
+                        }
+                    };
+
+                    tokio::task::spawn_blocking(move || {
+                        Python::attach(|py| {
+                            pythonize::depythonize::<serde_json::Value>(py_result.bind(py))
+                                .map_err(|e| anyhow::anyhow!("Failed to serialize response: {}", e))
+                        })
+                    })
+                    .await?
                 })
             });
 
