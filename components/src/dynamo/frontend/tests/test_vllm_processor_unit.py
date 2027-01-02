@@ -1097,6 +1097,306 @@ class TestReasoningParserMetadata:
         }
 
 
+# Qwen3 tokenizer plus the two M3 markers, which vLLM's M3 parser requires;
+# this gate does not read the M3 chat template or weights.
+@pytest.fixture(scope="module")
+def m3_tokenizer():
+    tokenizer = AutoTokenizer.from_pretrained(MODEL)
+    tokenizer.add_tokens(["<mm:think>", "</mm:think>"])
+    return tokenizer
+
+
+_M3_OPEN_PROMPT = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+_M3_OPEN_PROMPT_WITH_HISTORY = (
+    "<|im_start|>user\nA?<|im_end|>\n"
+    "<|im_start|>assistant\n<mm:think>a</mm:think>b<|im_end|>\n" + _M3_OPEN_PROMPT
+)
+_M3_CLOSED_PROMPT = _M3_OPEN_PROMPT + "</mm:think>\n\n"
+_M3_THINK_OPEN_PROMPT = _M3_OPEN_PROMPT + "<mm:think>\n"
+_M3_DISABLED_KWARGS = [
+    {"enable_thinking": False},
+    {"thinking_mode": "disabled"},
+    {"thinking": False, "enable_thinking": False, "thinking_mode": "disabled"},
+]
+
+
+def _minimax_m3_parser_class():
+    return ReasoningParserManager.get_reasoning_parser("minimax_m3")
+
+
+class TestMiniMaxM3DisabledThinking:
+    """MiniMax M3 with thinking disabled: the rendered prompt decides.
+
+    Mirrors the Rust preprocessor rule from #17120 and #18017. A chat template that
+    ignores the thinking control leaves the prompt open, and the model may still
+    write <mm:think>...</mm:think>; that must reach reasoning_content, not content.
+    """
+
+    @staticmethod
+    def _request(tokenizer, **overrides):
+        raw = {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Hi"}],
+            **overrides,
+        }
+        request, _, _, _, _ = _prepare_request(
+            raw, tokenizer=tokenizer, tool_parser_class=None
+        )
+        return request
+
+    @staticmethod
+    def _metadata(
+        tokenizer,
+        request,
+        prompt,
+        chat_template_kwargs,
+        parser=None,
+        *,
+        guided_decoding=None,
+        backend_defers_grammar=False,
+    ):
+        from dynamo.frontend.vllm_processor import _build_reasoning_parser_metadata
+
+        return _build_reasoning_parser_metadata(
+            parser or _minimax_m3_parser_class(),
+            tokenizer,
+            chat_template_kwargs,
+            request,
+            tokenizer.encode(prompt, add_special_tokens=False) if prompt else [],
+            None,
+            guided_decoding=guided_decoding,
+            backend_defers_grammar=backend_defers_grammar,
+        )
+
+    def test_request_gate_stays_open_only_for_minimax_m3(self):
+        disabled = {"enable_thinking": False}
+        assert prepost_module._reasoning_parser_enabled(
+            _minimax_m3_parser_class(), disabled
+        )
+        assert not prepost_module._reasoning_parser_enabled(
+            ReasoningParserManager.get_reasoning_parser("qwen3"), disabled
+        )
+
+    @pytest.mark.parametrize("kwargs", _M3_DISABLED_KWARGS)
+    @pytest.mark.parametrize(
+        "prompt",
+        [_M3_OPEN_PROMPT, _M3_OPEN_PROMPT_WITH_HISTORY],
+        ids=["open", "open-after-closed-history"],
+    )
+    def test_open_prompt_keeps_the_parser(self, m3_tokenizer, prompt, kwargs):
+        """The history case is the one is_reasoning_end() gets wrong."""
+        metadata = self._metadata(
+            m3_tokenizer, self._request(m3_tokenizer), prompt, kwargs
+        )
+
+        assert metadata.response_reasoning_ended is False
+        assert metadata.engine_reasoning_ended is False
+        assert metadata.parser_kwargs == {"chat_template_kwargs": kwargs}
+
+    def test_open_prompt_without_include_reasoning_still_parses(self, m3_tokenizer):
+        metadata = self._metadata(
+            m3_tokenizer,
+            self._request(m3_tokenizer, include_reasoning=False),
+            _M3_OPEN_PROMPT,
+            {"enable_thinking": False},
+        )
+
+        assert metadata.response_reasoning_ended is False
+        assert metadata.engine_reasoning_ended is True
+
+    @pytest.mark.parametrize("kwargs", _M3_DISABLED_KWARGS)
+    @pytest.mark.parametrize(
+        "prompt",
+        [_M3_CLOSED_PROMPT, _M3_CLOSED_PROMPT + " \n" * 100, ""],
+        ids=["closed", "closed-long-whitespace", "unknown"],
+    )
+    def test_closed_or_unknown_prompt_skips_the_parser(
+        self, m3_tokenizer, prompt, kwargs
+    ):
+        metadata = self._metadata(
+            m3_tokenizer, self._request(m3_tokenizer), prompt, kwargs
+        )
+
+        assert metadata.response_reasoning_ended is True
+        assert metadata.engine_reasoning_ended is True
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"response_format": {"type": "json_object"}},
+            {"tools": TOOL_REQUEST["tools"], "tool_choice": "required"},
+            {
+                "tools": TOOL_REQUEST["tools"],
+                "tool_choice": {
+                    "type": "function",
+                    "function": {"name": "get_weather"},
+                },
+            },
+            {"guided_json": {"type": "object"}},
+            {"structured_outputs": {"regex": "a+"}},
+        ],
+        ids=[
+            "response-format",
+            "required-tool",
+            "named-tool",
+            "guided-json",
+            "structured-outputs",
+        ],
+    )
+    def test_guided_output_on_open_prompt_skips_the_parser(
+        self, m3_tokenizer, overrides
+    ):
+        metadata = self._metadata(
+            m3_tokenizer,
+            self._request(m3_tokenizer, **overrides),
+            _M3_OPEN_PROMPT,
+            {"thinking_mode": "disabled"},
+        )
+
+        assert metadata.response_reasoning_ended is True
+        assert metadata.engine_reasoning_ended is True
+
+    @pytest.mark.parametrize("whitespace", ["", " \n" * 100])
+    @pytest.mark.parametrize("stream_response", [True, False])
+    @pytest.mark.parametrize("kwargs", _M3_DISABLED_KWARGS)
+    def test_explicit_guidance_after_open_think_keeps_the_parser(
+        self, m3_tokenizer, whitespace, stream_response, kwargs
+    ):
+        """A deferring worker applies explicit guidance after the opened reasoning."""
+        metadata = self._metadata(
+            m3_tokenizer,
+            self._request(m3_tokenizer, guided_json={"type": "object"}),
+            _M3_THINK_OPEN_PROMPT + whitespace,
+            kwargs,
+            guided_decoding={"json": {"type": "object"}},
+            backend_defers_grammar=True,
+        )
+
+        assert metadata.response_reasoning_ended is False
+        assert metadata.engine_reasoning_ended is False
+        assert metadata.parser_kwargs == {
+            "chat_template_kwargs": {**kwargs, "thinking_mode": "enabled"}
+        }
+        post, reasoning, content = self._stream(
+            m3_tokenizer,
+            _M3_THINK_OPEN_PROMPT + whitespace,
+            kwargs,
+            'plan</mm:think>{"a":1}',
+            stream_response=stream_response,
+            guided_json={"type": "object"},
+            guided_decoding={"json": {"type": "object"}},
+            backend_defers_grammar=True,
+        )
+
+        assert reasoning == "plan"
+        assert content == '{"a":1}'
+        assert post.reasoning_parser is not None
+        assert post._should_buffer_for_non_streaming_tool_parse() is not stream_response
+
+    def test_response_format_after_open_think_skips_the_parser(self, m3_tokenizer):
+        """Only explicit guided_*/structured_outputs earn the #18017 exception."""
+        metadata = self._metadata(
+            m3_tokenizer,
+            self._request(m3_tokenizer, response_format={"type": "json_object"}),
+            _M3_THINK_OPEN_PROMPT,
+            {"thinking_mode": "disabled"},
+        )
+
+        assert metadata.response_reasoning_ended is True
+
+    def test_other_parsers_keep_the_request_only_rule(self, m3_tokenizer):
+        """#8636 behavior is unchanged for parsers other than MiniMax M3."""
+        metadata = self._metadata(
+            m3_tokenizer,
+            self._request(m3_tokenizer),
+            _M3_OPEN_PROMPT,
+            {"enable_thinking": False},
+            parser=ReasoningParserManager.get_reasoning_parser("qwen3"),
+        )
+
+        assert metadata.response_reasoning_ended is True
+        assert metadata.engine_reasoning_ended is True
+
+    def _stream(
+        self,
+        tokenizer,
+        prompt,
+        kwargs,
+        text,
+        *,
+        stream_response=True,
+        guided_decoding=None,
+        backend_defers_grammar=False,
+        **overrides,
+    ):
+        # A non-streaming response with a tool parser buffers the whole output and
+        # splits reasoning from it in one extract_reasoning() call.
+        tool_parser = None
+        if stream_response:
+            request = self._request(tokenizer, **overrides)
+        else:
+            request = self._request(
+                tokenizer, tools=TOOL_REQUEST["tools"], tool_choice="auto", **overrides
+            )
+            tool_parser = ToolParserManager.get_tool_parser("hermes")(
+                tokenizer, tools=request.tools
+            )
+        metadata = self._metadata(
+            tokenizer,
+            request,
+            prompt,
+            kwargs,
+            guided_decoding=guided_decoding,
+            backend_defers_grammar=backend_defers_grammar,
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=tokenizer.encode(prompt, add_special_tokens=False),
+            tool_parser=tool_parser,
+            reasoning_parser_class=_minimax_m3_parser_class(),
+            chat_template_kwargs=metadata.parser_kwargs["chat_template_kwargs"],
+            response_reasoning_ended=metadata.response_reasoning_ended,
+            stream_response=stream_response,
+            backend_defers_grammar=backend_defers_grammar,
+        )
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        reasoning = content = ""
+        for n, tid in enumerate(ids):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text=tokenizer.decode([tid]),
+                    token_ids=[tid],
+                    finish_reason="stop" if n == len(ids) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            delta = (choice or {}).get("delta") or (choice or {}).get("message") or {}
+            reasoning += delta.get("reasoning_content") or ""
+            content += delta.get("content") or ""
+        return post, reasoning, content
+
+    @pytest.mark.parametrize("stream_response", [True, False])
+    @pytest.mark.parametrize("kwargs", _M3_DISABLED_KWARGS)
+    def test_open_prompt_splits_generated_reasoning(
+        self, m3_tokenizer, kwargs, stream_response
+    ):
+        post, reasoning, content = self._stream(
+            m3_tokenizer,
+            _M3_OPEN_PROMPT,
+            kwargs,
+            "<mm:think>plan</mm:think>Hello",
+            stream_response=stream_response,
+        )
+
+        assert content == "Hello"
+        assert reasoning == "plan"
+        assert post.reasoning_parser is not None
+        assert post._should_buffer_for_non_streaming_tool_parse() is not stream_response
+
+
 class TestReasoningParserOutputCapability:
     def test_harmony_note_only_for_gptoss(self):
         from dynamo.frontend.vllm_processor import (
@@ -2470,6 +2770,88 @@ async def _capture_rendered_reasoning_processors(
         assert template_kwargs[key] == value
 
     return captured["dynamo_preproc"], captured["post"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.core
+@pytest.mark.parametrize(
+    "guidance", ["response-format", "response-schema", "guided-json", "structured-json"]
+)
+@pytest.mark.parametrize("kwargs", _M3_DISABLED_KWARGS[:2])
+@pytest.mark.parametrize("backend_defers_grammar", [False, True])
+@pytest.mark.parametrize("include_reasoning", [False, True])
+@pytest.mark.parametrize("combined_chunk", [False, True], ids=["tokens", "whole"])
+async def test_m3_json_guidance_matches_response_parsing(
+    vllm_processor_module,
+    monkeypatch,
+    m3_tokenizer,
+    guidance,
+    kwargs,
+    backend_defers_grammar,
+    include_reasoning,
+    combined_chunk,
+):
+    """Effective worker guidance and response parsing must agree about reasoning."""
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Hi"}],
+        "chat_template_kwargs": kwargs,
+        "include_reasoning": include_reasoning,
+        "max_completion_tokens": 32,
+        "stream": True,
+    }
+    if guidance == "response-format":
+        request["response_format"] = {"type": "json_object"}
+    elif guidance == "response-schema":
+        request["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": {"type": "object"}},
+        }
+    elif guidance == "guided-json":
+        request["guided_json"] = {"type": "object"}
+    else:
+        request["structured_outputs"] = {"json": {"type": "object"}}
+    metadata, post = await _capture_rendered_reasoning_processors(
+        vllm_processor_module,
+        monkeypatch,
+        m3_tokenizer,
+        request,
+        _M3_THINK_OPEN_PROMPT,
+        "minimax_m3",
+        backend_defers_grammar,
+    )
+    assert metadata["sampling_options"]["guided_decoding"] == {
+        "json": {"type": "object"}
+    }
+    parses_reasoning = not guidance.startswith("response-") and backend_defers_grammar
+    assert metadata["reasoning_ended"] is (not parses_reasoning)
+    assert (post.reasoning_parser is not None) is parses_reasoning
+    if parses_reasoning:
+        assert (
+            metadata["reasoning_parser_kwargs"]["chat_template_kwargs"]["thinking_mode"]
+            == "enabled"
+        )
+    answer = '{"a":1}'
+    output = "plan</mm:think>" + answer if parses_reasoning else answer
+    ids = m3_tokenizer.encode(output, add_special_tokens=False)
+    chunks = [ids] if combined_chunk else [[tid] for tid in ids]
+    content = reasoning = ""
+    for index, chunk in enumerate(chunks):
+        choice = post.process_output(
+            SimpleNamespace(
+                index=0,
+                text=m3_tokenizer.decode(chunk),
+                token_ids=chunk,
+                finish_reason="stop" if index == len(chunks) - 1 else None,
+                logprobs=None,
+            )
+        )
+        delta = (choice or {}).get("delta") or {}
+        content += delta.get("content") or ""
+        reasoning += delta.get("reasoning_content") or ""
+    assert content == answer
+    assert reasoning == ("plan" if parses_reasoning and include_reasoning else "")
+    assert choice["finish_reason"] == "stop"
 
 
 @pytest.mark.asyncio
