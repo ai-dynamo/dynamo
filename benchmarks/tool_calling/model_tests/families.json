@@ -1,0 +1,296 @@
+{
+  "schema_version": 1,
+  "profiles": {
+    "generic": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "deepseek_v4": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "gemma4": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": false,
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "qwen3_coder": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": false,
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "qwen3_5": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": false,
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "glm5": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": false,
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "glm53": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "clear_thinking": true,
+          "enable_thinking": true,
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "clear_thinking": true,
+          "enable_thinking": false,
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "glm47": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": false,
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "minimax_m2": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "minimax_m3": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "thinking": true,
+          "thinking_mode": "enabled"
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "thinking": false,
+          "thinking_mode": "disabled"
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "gpt_oss": {
+      "reasoning_mode": "always_on",
+      "enabled_request": {
+        "reasoning_effort": "low"
+      },
+      "disabled_request": {
+        "reasoning_effort": "low"
+      },
+      "disabled_expectation": null,
+      "accepts_template_controls": false,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "kimi_k2": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "kimi_k3": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [],
+      "temperature": null
+    },
+    "muse_glimmer": {
+      "reasoning_mode": "always_on",
+      "enabled_request": {},
+      "disabled_request": {},
+      "disabled_expectation": null,
+      "accepts_template_controls": false,
+      "forbidden_output_fragments": [
+        "<|message|>",
+        "<|start|>",
+        "<|eom|>",
+        "<|eot|>",
+        "to=self",
+        "<atem:function_calls>",
+        "</atem:function_calls>",
+        "<atem:invoke",
+        "</atem:invoke>",
+        "<atem:parameter",
+        "</atem:parameter>",
+        "<|patch|>",
+        "<|video|>"
+      ],
+      "temperature": 1.0
+    },
+    "qwen3_coder_xml": {
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": false,
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
+      "forbidden_output_fragments": [
+        "<parameter=",
+        "</parameter>",
+        "</function>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "<tool_response>",
+        "</tool_response>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|image_pad|>",
+        "<|audio_start|>",
+        "<|audio_end|>",
+        "<|audio_pad|>"
+      ],
+      "temperature": null
+    }
+  }
+}

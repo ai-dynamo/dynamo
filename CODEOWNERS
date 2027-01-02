@@ -71,6 +71,7 @@
 /lib/http-server/                                                                                       @ai-dynamo/dynamo-frontend-codeowners
 /lib/model-card-types/                                                                                  @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/protocols/                                                                                @ai-dynamo/dynamo-frontend-codeowners
+/benchmarks/tool_calling/                                                                               @ai-dynamo/dynamo-frontend-codeowners
 /examples/chat_templates/                                                                               @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/protocols/src/                                                                            @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/generate-format/                                                                          @ai-dynamo/dynamo-frontend-codeowners

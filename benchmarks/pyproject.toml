@@ -41,6 +41,8 @@ classifiers = [
 dependencies = [
     "aisim==0.15.0.dev202612010000000115 ; python_version >= '3.11' and python_version < '3.14'",
     "aiperf==0.14.0",
+    "jsonschema>=4.23,<5",
+    "referencing>=0.35,<1",
     "matplotlib",
     "networkx",
     "numpy",
@@ -73,6 +75,11 @@ ignore_missing_imports = true
 check_untyped_defs = true
 
 [tool.pytest.ini_options]
+markers = [
+    "unit: unit tests",
+    "gpu_0: tests requiring no GPU",
+    "pre_merge: tests suitable for pre-merge validation",
+]
 addopts = [
     "-ra",
     "--showlocals",

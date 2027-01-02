@@ -1656,6 +1656,11 @@ navigation:
       - page: Compatibility
         path: pages/reference/general/compatibility.mdx
         hidden: true
+
+      - page: Tool-Calling Verification
+        path: pages/reference/general/tool-calling-verification.md
+        slug: tool-calling-verification
+
       - section: Releases
         icon: tag
         skip-slug: true
