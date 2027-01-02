@@ -431,6 +431,14 @@ def test_encode_worker_keeps_cache_uuid_client_error():
         handler._extract_media_inputs({"multi_modal_uuids": {"image": ["cached"]}})
 
 
+def test_encode_worker_keeps_unsupported_decoded_video_client_error():
+    handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
+    with pytest.raises(ValueError, match="Frontend-decoded"):
+        handler._extract_media_inputs(
+            {"multi_modal_data": {"video_url": [{"Decoded": {"shape": [2, 4, 4, 3]}}]}}
+        )
+
+
 def test_encode_worker_keeps_video_url_policy_error(monkeypatch):
     handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
     error = UrlValidationError("video URL is blocked")
@@ -638,6 +646,28 @@ def test_frontend_decoded_video_falls_back_to_duration_fps(frame_indices, frame_
     )
 
     assert video.avg_fps == frame_count / 10.0
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"fps": "bad", "duration": 1.0, "frames_indices": [0, 24]},
+        {"fps": 24.0, "duration": [1], "frames_indices": [0, 24]},
+        {"fps": 24.0, "duration": 1.0, "frames_indices": [0, "bad"]},
+    ],
+)
+def test_frontend_decoded_video_rejects_invalid_timing_metadata(metadata):
+    frames = np.zeros((2, 4, 4, 3), dtype=np.uint8)
+    with pytest.raises(RuntimeError, match="timing metadata") as raised:
+        FrontendDecodedVideo(frames, metadata)
+    assert isinstance(raised.value.__cause__, (TypeError, ValueError))
+
+
+@pytest.mark.parametrize("fps", [0, -1, float("nan"), float("inf")])
+def test_frontend_decoded_video_rejects_invalid_fps(fps):
+    frames = np.zeros((2, 4, 4, 3), dtype=np.uint8)
+    with pytest.raises(RuntimeError, match="valid fps"):
+        FrontendDecodedVideo(frames, {"fps": fps, "frames_indices": [0, 24]})
 
 
 @pytest.mark.asyncio

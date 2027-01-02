@@ -25,11 +25,7 @@ from transformers import AutoTokenizer
 from dynamo._core import Client, Context
 from dynamo.common.http import fetch_bytes
 from dynamo.common.http.media_reference import max_media_bytes
-from dynamo.common.http.url_validator import (
-    UrlValidationError,
-    UrlValidationPolicy,
-    validate_media_url,
-)
+from dynamo.common.http.url_validator import UrlValidationPolicy, validate_media_url
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
     CachedEmbedding,
     MultimodalEmbeddingCacheManager,
@@ -925,12 +921,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         image_items = mm_data.get(IMAGE_URL_KEY, [])
         if not isinstance(image_items, list):
             raise RuntimeError("multi_modal_data.image_url must be a list.")
-        try:
-            video_urls = extract_media_urls(mm_data, VIDEO_URL_KEY) or []
-        except UrlValidationError:
-            raise
-        except (ValueError, TypeError) as error:
-            raise RuntimeError("Invalid encode worker video handoff") from error
+        video_urls = extract_media_urls(mm_data, VIDEO_URL_KEY) or []
 
         if not image_items and not video_urls:
             raise InvalidArgument(
