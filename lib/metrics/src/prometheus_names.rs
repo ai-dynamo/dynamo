@@ -192,7 +192,8 @@ pub mod frontend_service {
     /// Total number of LLM requests processed
     pub const REQUESTS_TOTAL: &str = "requests_total";
 
-    /// Total number of LLM requests accepted by the frontend handler
+    /// Total number of LLM requests received by a frontend inference endpoint,
+    /// including requests rejected because the model is not ready or the endpoint is disabled
     pub const REQUESTS_STARTED_TOTAL: &str = "requests_started_total";
 
     /// Admitted requests that have not produced an output token.

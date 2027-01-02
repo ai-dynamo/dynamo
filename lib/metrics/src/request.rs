@@ -1065,7 +1065,7 @@ impl Metrics {
         let request_started_counter = IntCounterVec::new(
             Opts::new(
                 frontend_metric_name(frontend_service::REQUESTS_STARTED_TOTAL),
-                "Total number of LLM requests accepted by the frontend handler",
+                "Total number of LLM requests received by a frontend inference endpoint, including requests rejected because the model is not ready or the endpoint is disabled",
             ),
             &["model", "endpoint", "request_type"],
         )
@@ -1507,7 +1507,9 @@ impl Metrics {
             .inc()
     }
 
-    /// Increment the counter for requests accepted by the frontend handler.
+    /// Increment the counter for requests received by a frontend inference
+    /// endpoint, including requests rejected because the model is not ready or
+    /// the endpoint is disabled.
     fn inc_request_started_counter(
         &self,
         model: &str,
