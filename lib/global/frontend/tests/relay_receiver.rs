@@ -13,6 +13,7 @@ use dynamo_global_router::{InFlightTracker, Pool, RoundRobinSelector};
 use grpc::pool_view_frame::Event;
 use grpc::pool_view_receiver_client::PoolViewReceiverClient;
 use grpc::{Hello, PoolViewFrame, Snapshot};
+use reqwest::{StatusCode, header};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -104,6 +105,15 @@ async fn two_routers_forward_only_while_a_relay_is_live_and_reconnect_recovers()
             "east",
             vec![pool_url.parse().unwrap()],
         )])));
+        let initial = discovery.borrow().clone();
+        let mut candidates = initial.pools().to_vec();
+        candidates.push(Pool::new(
+            &PoolKey::new("east", "dynamo", "green").unwrap(),
+            "other",
+            "east",
+            vec![pool_url.parse().unwrap()],
+        ));
+        let with_pending_model = Arc::new(PoolSnapshot::new(candidates));
         let mut routers = Vec::new();
         for _ in 0..2 {
             let cancel = CancellationToken::new();
@@ -114,10 +124,7 @@ async fn two_routers_forward_only_while_a_relay_is_live_and_reconnect_recovers()
             let shutdown = cancel.clone();
             let receiver = tokio::spawn(serve_relay_views(listener, catalog, shutdown));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!(
-                "http://{}/v1/chat/completions",
-                listener.local_addr().unwrap()
-            );
+            let url = format!("http://{}", listener.local_addr().unwrap());
             let in_flight = Arc::new(InFlightTracker::new());
             let metrics = Metrics::new(None, in_flight.clone());
             let frontend = app(
@@ -136,15 +143,51 @@ async fn two_routers_forward_only_while_a_relay_is_live_and_reconnect_recovers()
             .build()
             .unwrap();
         for (_, current, address, url, _, _) in &mut routers {
-            let post = || {
-                http.post(url.as_str())
-                    .json(&serde_json::json!({"model": "qwen"}))
+            let post_model = |model: &str| {
+                http.post(format!("{url}/v1/chat/completions"))
+                    .json(&serde_json::json!({"model": model}))
                     .send()
             };
-            assert!(!post().await.unwrap().status().is_success());
+            let post = || post_model("qwen");
+            let probe = |path| http.get(format!("{url}{path}")).send();
+            assert_eq!(probe("/live").await.unwrap().status(), StatusCode::OK);
+            let response = post().await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            assert_eq!(
+                post_model("unknown").await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                probe("/ready").await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
             let (first, first_task) = publish(*address, "relay-a").await;
             wait_count(current, 1).await;
+            assert_eq!(probe("/ready").await.unwrap().status(), StatusCode::OK);
             assert!(post().await.unwrap().status().is_success());
+
+            current.borrow_and_update();
+            discovery.send_replace(with_pending_model.clone());
+            current.changed().await.unwrap();
+            assert_eq!(probe("/health").await.unwrap().status(), StatusCode::OK);
+            assert_eq!(
+                probe("/ready").await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(post().await.unwrap().status().is_success());
+            assert_eq!(
+                post_model("other").await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            discovery.send_replace(initial.clone());
+            current.changed().await.unwrap();
+            assert_eq!(probe("/ready").await.unwrap().status(), StatusCode::OK);
+            assert_eq!(
+                post_model("other").await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+
             let (second, second_task) = publish(*address, "relay-b").await;
             drop(first);
             first_task.await.unwrap().unwrap();
@@ -153,7 +196,14 @@ async fn two_routers_forward_only_while_a_relay_is_live_and_reconnect_recovers()
             drop(second);
             second_task.await.unwrap().unwrap();
             wait_count(current, 0).await;
-            assert!(!post().await.unwrap().status().is_success());
+            assert_eq!(
+                post().await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                probe("/ready").await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
             assert_eq!(discovery.borrow().pools().len(), 1);
 
             let (old, old_task) = publish(*address, "relay-a").await;
