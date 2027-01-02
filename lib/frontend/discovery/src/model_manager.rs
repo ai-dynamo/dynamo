@@ -64,7 +64,9 @@ use dynamo_router_host::{
     KvRouter, SelectionPolicySource,
     lora_demand::LoraDemand,
     lora_routing::LoraKvPolicy,
-    prefill_router::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo},
+    prefill_router::{
+        PrefillEndpointProvider, PrefillGroup, PrefillKvRouterArgs, PrefillWorkerInfo,
+    },
     worker_set_target::WorkerSetTarget,
 };
 use dynamo_router_protocol::worker_type::WorkerType;
@@ -2904,6 +2906,20 @@ fn kv_transfer_routing_constraints(
 /// manager. Each method is the inherent one of the same name.
 #[async_trait::async_trait]
 impl PrefillEndpointProvider for ModelManager {
+    fn prefill_groups(&self, model: &str) -> Vec<PrefillGroup> {
+        self.get_committed_model(model)
+            .and_then(|model| {
+                model.prefill_groups(|p, d| {
+                    let expected = p.topology_target()?;
+                    d.prefill_router
+                        .as_ref()?
+                        .clone()
+                        .routing_group(&expected.group, expected.generation)
+                })
+            })
+            .unwrap_or_default()
+    }
+
     async fn get_or_create_runtime_config_watcher(
         &self,
         endpoint: &Endpoint,

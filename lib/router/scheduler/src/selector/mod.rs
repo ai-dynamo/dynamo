@@ -236,7 +236,7 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
 /// were built from, so the selected worker's fetch source comes from the summary that
 /// scored every row.
 pub struct PreparedCandidates {
-    rows: PreparedRows,
+    pub(crate) rows: PreparedRows,
     kv_transfer_sources: Option<KvTransferSourceSummary>,
 }
 
@@ -621,7 +621,7 @@ pub(crate) fn request_info_of(
 
 /// The fields of `request` a policy may read, as [`WorkerSelectionRequest`] exposes them,
 /// with `pinned_worker` as its pin.
-fn worker_selection_request(
+pub(crate) fn worker_selection_request(
     request: &SchedulingRequest,
     block_size: u32,
     pinned_worker: Option<WorkerWithDpRank>,

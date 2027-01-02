@@ -4,7 +4,8 @@
 //! A Model represents a named model (e.g., "llama-3-70b") that may be served by
 //! one or more WorkerSets. Each WorkerSet corresponds to a namespace.
 //!
-//! Requests are routed to a WorkerSet selected by weighted random (proportional to worker count).
+//! The initial WorkerSet is weighted by worker count. Compatible P/D groups
+//! may opt into a final choice after tokenization.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -214,6 +215,32 @@ pub struct Model {
     /// without writing shared state and writers publish a modified copy.
     worker_sets: ArcSwap<WorkerSetMap>,
     update_lock: parking_lot::Mutex<()>,
+}
+
+// Supplement the same-role admission checksum for settings used before the
+// final group choice. Per-worker capacity, DP rank and endpoints may differ.
+fn compatible_for_prefill(a: &WorkerSet, b: &WorkerSet) -> bool {
+    use dynamo_model_card::local_model::runtime_config::TOKEN_BUDGET_RUNTIME_KEY;
+    let (x, y) = (&a.card().runtime_config, &b.card().runtime_config);
+    a.mdcsum() == b.mdcsum()
+        && a.card().lora.is_none()
+        && b.card().lora.is_none()
+        && a.card().source_path == b.card().source_path
+        && a.card().needs == b.card().needs
+        && x.context_length == y.context_length
+        && x.runtime_data.get(TOKEN_BUDGET_RUNTIME_KEY)
+            == y.runtime_data.get(TOKEN_BUDGET_RUNTIME_KEY)
+        && x.hash_lookahead_tokens() == y.hash_lookahead_tokens()
+        && x.tool_call_parser == y.tool_call_parser
+        && x.reasoning_parser == y.reasoning_parser
+        && x.tool_call_arguments_format == y.tool_call_arguments_format
+        && x.tokenizer_backend == y.tokenizer_backend
+        && x.tokenizer_fallback_enabled == y.tokenizer_fallback_enabled
+        && x.structural_tag == y.structural_tag
+        && x.structural_tag_mode == y.structural_tag_mode
+        && x.structural_tag_schema == y.structural_tag_schema
+        && x.structural_tag_scope == y.structural_tag_scope
+        && x.exclude_tools_when_tool_choice_none == y.exclude_tools_when_tool_choice_none
 }
 
 impl Model {
@@ -559,6 +586,48 @@ impl Model {
             topology,
             serving_ready,
         }
+    }
+
+    /// A partial comparison could steal traffic from an incompatible group.
+    /// Keep the initial weighted choice whenever the serving contract differs.
+    pub(crate) fn prefill_groups<T>(
+        &self,
+        mut project: impl FnMut(&WorkerSet, &WorkerSet) -> Option<T>,
+    ) -> Option<Vec<T>> {
+        use dynamo_router_protocol::worker_type::WorkerType;
+        let sets = self.worker_sets.load();
+        if sets.len() < 4 {
+            return None;
+        }
+        let mut groups = Vec::new();
+        let mut reference = None;
+        for (_, workers) in Self::worker_sets_by_namespace(&sets) {
+            if !Self::evaluate_namespace(workers.iter().map(|ws| (*ws, ws.live_worker_count())))
+                .ready
+            {
+                continue;
+            }
+            let [a, b] = workers.as_slice() else {
+                return None;
+            };
+            let (p, d) = match (a.card().worker_type?, b.card().worker_type?) {
+                (WorkerType::Prefill, WorkerType::Decode) => (*a, *b),
+                (WorkerType::Decode, WorkerType::Prefill) => (*b, *a),
+                _ => return None,
+            };
+            if p.live_worker_count() == 0 || d.live_worker_count() == 0 {
+                continue;
+            }
+            if let Some((prefill, decode)) = reference {
+                if !compatible_for_prefill(prefill, p) || !compatible_for_prefill(decode, d) {
+                    return None;
+                }
+            } else {
+                reference = Some((p, d));
+            }
+            groups.push(project(p, d)?);
+        }
+        (groups.len() > 1).then_some(groups)
     }
 
     /// Whether the committed sets in this namespace form a live topology.
@@ -2282,6 +2351,39 @@ mod tests {
         pr.set_target(None);
         ws.prefill_router = Some(pr);
         Arc::new(ws)
+    }
+
+    #[test]
+    fn prefill_groups_require_compatible_live_pairs() {
+        use dynamo_router_protocol::worker_type::WorkerType;
+        let model = Model::new("test".into());
+        let add_pair = |namespace: &str, parser: Option<&str>| {
+            let mut card = ModelDeploymentCard::default();
+            card.worker_type = Some(WorkerType::Prefill);
+            let p = WorkerSet::new(namespace.into(), "p".into(), card.clone());
+            model.add_worker_set(format!("{namespace}-p"), Arc::new(p));
+            card.worker_type = Some(WorkerType::Decode);
+            card.needs = vec![vec![WorkerType::Prefill]];
+            card.runtime_config.tool_call_parser = parser.map(String::from);
+            let d = WorkerSet::new(namespace.into(), "d".into(), card);
+            model.add_worker_set(format!("{namespace}-d"), Arc::new(d));
+        };
+        let groups = || {
+            model.prefill_groups(|p, d| {
+                assert_eq!(p.namespace(), d.namespace());
+                Some(())
+            })
+        };
+        add_pair("red", None);
+        assert!(groups().is_none());
+        add_pair("blue", None);
+        add_pair("green", None);
+        assert_eq!(groups().unwrap().len(), 3);
+        model.remove_worker_set("green-p");
+        assert_eq!(groups().unwrap().len(), 2);
+        // Equal admission checksums do not prove equal parsing behavior.
+        add_pair("gold", Some("different"));
+        assert!(groups().is_none());
     }
 
     /// Prefill-router lifecycle is not a separate model-visibility policy. Registered worker

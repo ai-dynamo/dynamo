@@ -411,6 +411,17 @@ impl EmbeddedSelection {
         self.partition.key()
     }
 
+    pub(crate) async fn prefill_pool(
+        &self,
+        prompt: dynamo_scheduler::host::PromptView<'_>,
+        track_blocks: bool,
+    ) -> Option<dynamo_scheduler::host::PrefillLookup> {
+        self.service
+            .core()
+            .prefill_pool(self.partition.key(), prompt, track_blocks)
+            .await
+    }
+
     pub(crate) async fn run_selection_with_refresh(
         &self,
         operation: SelectionOperation<'_>,

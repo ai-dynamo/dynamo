@@ -406,6 +406,16 @@ impl RoutingHost {
         }
     }
 
+    pub(crate) fn has_free_workers(&self) -> bool {
+        let client = &self.inner.client;
+        let overloaded = client.overloaded_instance_ids();
+        client.available_instance_ids().is_some_and(|workers| {
+            workers
+                .iter()
+                .any(|id| overloaded.as_ref().is_none_or(|busy| !busy.contains(id)))
+        })
+    }
+
     pub(crate) fn available_worker_ids(&self) -> HashSet<u64> {
         self.inner
             .client

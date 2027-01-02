@@ -183,6 +183,25 @@ impl<
         }))
     }
 
+    /// Read-only snapshot for comparing pools before any one queue owns the request.
+    /// A runtime policy replacement invalidates the startup policy used for comparison.
+    pub(crate) fn pool_rows(
+        &self,
+        request: &SchedulingRequest,
+    ) -> Option<dynamo_worker_selection::PreparedRows> {
+        let initial = self.initial_preparer.as_ref()?;
+        let prepared = self.prepare_candidates(request, None)?;
+        if !Arc::ptr_eq(initial, self.candidate_preparer.load().as_ref()?) {
+            return None;
+        }
+        let full = &prepared.load.as_ref()?.full_ranks;
+        let mut rows = prepared.candidates.rows;
+        if !full.is_empty() {
+            rows.retain(|row| !full.worker_is_full(row.worker.worker_id, u32::from(row.dp_size)));
+        }
+        Some(rows)
+    }
+
     /// Project every rank's load for `request` on the caller task and judge it against the
     /// host's reject thresholds, as the actor would with no writes of its own in between.
     fn prepare_load(&self, request: &SchedulingRequest, overlap: bool) -> PreparedLoad {

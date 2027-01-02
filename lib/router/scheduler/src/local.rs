@@ -144,6 +144,14 @@ where
         (request, block_hashes)
     }
 
+    pub(crate) fn pool_rows(
+        &self,
+        request: &SchedulingRequest,
+    ) -> Option<dynamo_worker_selection::PreparedRows> {
+        self.track_prefill_tokens_default
+            .then(|| self.queue.pool_rows(request))?
+    }
+
     fn worker_dp_ranges(workers: &HashMap<WorkerId, C>) -> Vec<WorkerDpRange> {
         workers
             .iter()

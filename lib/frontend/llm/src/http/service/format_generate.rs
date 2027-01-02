@@ -86,7 +86,9 @@ impl RequestContinuation for ExchangeCell {
         delivered_tokens: usize,
         request: &mut PreprocessedRequest,
     ) -> Result<(), String> {
-        self.lock().migrate(delivered_tokens, request)
+        self.lock().migrate(delivered_tokens, request)?;
+        request.preserve_selected_worker_set = true;
+        Ok(())
     }
 }
 
@@ -418,6 +420,7 @@ async fn handler(
         Ok(bound) => bound,
         Err(error) => return reject(client_error(format, error)),
     };
+    request.preserve_selected_worker_set = true;
     request.tracker = Some(tracker.clone());
     let migration = exchange.migration();
     let exchange: SharedExchange = Arc::new(ExchangeCell(Mutex::new(exchange)));

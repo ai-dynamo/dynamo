@@ -3974,12 +3974,15 @@ impl OpenAIPreprocessor {
             builder.eos_token_ids(eos_token_ids);
         }
 
+        let structured_response = Self::has_structured_response_format(request);
+        // Response parsing consults the decode worker in this pipeline's runtime watch.
+        builder.preserve_selected_worker_set(structured_response);
         let has_thinking_budget = stop_conditions.max_thinking_tokens.is_some();
         if has_thinking_budget
             && self
                 .runtime_config
                 .supports_runtime_capability(SGLANG_GENERATE_CAPABILITY)
-            && Self::has_structured_response_format(request)
+            && structured_response
             && !Self::structured_response_supports_sglang_reasoning_gate(
                 self.runtime_config.reasoning_parser.as_deref(),
             )
@@ -22410,6 +22413,37 @@ mod tests {
             (!text.is_empty()).then(|| ChatCompletionMessageContent::Text(text.into()));
         choice.finish_reason = terminal.then_some(FinishReason::Stop);
         chunk
+    }
+
+    #[tokio::test]
+    async fn glm_structured_responses_keep_the_pipeline_with_the_decode_worker_watch() {
+        let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+        preprocessor.runtime_config = glm_json_timing_config(Some(serde_json::json!(false)), None);
+        preprocessor.tool_call_parser = Some("glm47".into());
+        for (format, preserve) in [
+            (serde_json::json!({"type": "json_object"}), true),
+            (
+                serde_json::json!({"type": "json_schema", "json_schema": {
+                    "name": "answer", "schema": {"type": "object"}
+                }}),
+                true,
+            ),
+            (serde_json::json!({"type": "text"}), false),
+            (serde_json::Value::Null, false),
+        ] {
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "response_format": format,
+                }))
+                .unwrap();
+            let (prepared, _, _) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(prepared.preserve_selected_worker_set, preserve, "{format}");
+        }
     }
 
     /// Workers sharing a model identity can advertise opposite grammar timing;

@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Generator
 
@@ -14,8 +16,10 @@ import pytest
 from tests.frontend.conftest import MockerWorkerProcess, wait_for_http_completions_ready
 from tests.utils.client import send_request
 from tests.utils.constants import QWEN
+from tests.utils.http_checks import check_health_ready
 from tests.utils.managed_process import DynamoFrontendProcess
 from tests.utils.port_utils import ServicePorts
+from tests.utils.router_nvext import require_router_worker_id, router_nvext_extra_body
 from tests.utils.sglang_generate import assert_native_stream, stream_generate
 
 TEST_MODEL = QWEN
@@ -24,14 +28,25 @@ OUTPUT_IDS = [101, 202, 303]
 REQUEST_ID = "native-replay"
 
 pytestmark = [
-    pytest.mark.pre_merge,
     pytest.mark.e2e,
-    pytest.mark.core,
     pytest.mark.gpu_0,
     pytest.mark.parallel,
-    pytest.mark.sglang,
-    pytest.mark.model(TEST_MODEL),
 ]
+
+
+def write_replay_trace(path: Path, request_id: str, token_ids: list[int]) -> Path:
+    path.write_text(
+        json.dumps(
+            {
+                "request_id": request_id,
+                "output_length": len(token_ids),
+                "output_token_ids": token_ids,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
 
 
 @pytest.fixture(scope="function")
@@ -45,17 +60,8 @@ def sglang_generate_mocker(
     _ = runtime_services_dynamic_ports, predownload_tokenizers
     frontend_port = dynamo_dynamic_ports.frontend_port
     system_port = dynamo_dynamic_ports.system_ports[0]
-    replay_trace = tmp_path / "sglang-response-replay.jsonl"
-    replay_trace.write_text(
-        json.dumps(
-            {
-                "request_id": REQUEST_ID,
-                "output_length": len(OUTPUT_IDS),
-                "output_token_ids": OUTPUT_IDS,
-            }
-        )
-        + "\n",
-        encoding="utf-8",
+    replay_trace = write_replay_trace(
+        tmp_path / "sglang-response-replay.jsonl", REQUEST_ID, OUTPUT_IDS
     )
 
     with DynamoFrontendProcess(
@@ -84,6 +90,10 @@ def sglang_generate_mocker(
             yield frontend_port
 
 
+@pytest.mark.pre_merge
+@pytest.mark.core
+@pytest.mark.sglang
+@pytest.mark.model(TEST_MODEL)
 @pytest.mark.timeout(120)
 def test_native_generate_replays_incremental_ids_and_keeps_openai_canonical(
     sglang_generate_mocker: int,
@@ -139,3 +149,177 @@ def test_native_generate_replays_incremental_ids_and_keeps_openai_canonical(
     assert completion_body.get("object") == "text_completion"
     assert completion_body.get("choices")
     assert "sglang_response" not in completion.text
+
+
+@pytest.mark.pre_merge
+@pytest.mark.router
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("num_system_ports", [4], indirect=True)
+def test_native_generate_keeps_the_selected_workerset_during_prefill_routing(
+    request: pytest.FixtureRequest,
+    dynamo_dynamic_ports: ServicePorts,
+    tmp_path: Path,
+) -> None:
+    ports = dynamo_dynamic_ports
+    model = "sglang-rollout"
+    model_path = (
+        Path(__file__).resolve().parents[2]
+        / "lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
+    )
+    base_url = f"http://localhost:{ports.frontend_port}"
+    transport_args = [
+        "--discovery-backend",
+        "file",
+        "--request-plane",
+        "tcp",
+        "--event-plane",
+        "zmq",
+    ]
+    runtime_env = {
+        "DYN_FILE_KV": str(tmp_path / "discovery"),
+        "DYN_EVENT_PLANE_HOST": "127.0.0.1",
+        "DYN_HTTP_RPC_HOST": "127.0.0.1",
+        "DYN_TCP_RPC_HOST": "127.0.0.1",
+    }
+    request_id = "native-rollout"
+    native_ids = [101, 202, 303]
+    ordinary_ids = [404, 505, 606]
+
+    def start_pair(
+        stack: ExitStack, namespace: str, slot: int, *, native: bool
+    ) -> None:
+        trace = write_replay_trace(
+            tmp_path / f"{namespace}.jsonl",
+            request_id,
+            native_ids if native else ordinary_ids,
+        )
+        for index, role in enumerate(("prefill", "decode"), start=slot):
+            component = "prefill" if role == "prefill" else "backend"
+            args = [
+                *transport_args,
+                "--model-name",
+                model,
+                "--endpoint",
+                f"dyn://{namespace}.{component}.generate",
+                "--engine-type",
+                "sglang",
+                "--disaggregation-mode",
+                role,
+                "--block-size",
+                "64",
+                "--enable-prefix-caching",
+            ]
+            if native:
+                args.append("--sglang-generate")
+            if role == "prefill":
+                args.extend(
+                    ["--bootstrap-ports", str(ports.nixl_side_channel_ports[index])]
+                )
+            else:
+                args.extend(["--response-replay-trace-path", str(trace)])
+            worker = MockerWorkerProcess(
+                request,
+                str(model_path),
+                ports.frontend_port,
+                ports.system_ports[index],
+                worker_id=f"{namespace}-{role}",
+                extra_args=args,
+                extra_env=runtime_env,
+            )
+            if role == "prefill":
+                # A prefill-only namespace does not expose a serving model yet.
+                worker.health_check_urls = [
+                    (
+                        f"http://localhost:{ports.system_ports[index]}/health",
+                        check_health_ready,
+                    )
+                ]
+            else:
+                worker.health_check_urls.append(
+                    (
+                        f"{base_url}/v1/models/{model}/ready",
+                        lambda response: response.json()["namespaces"]
+                        .get(namespace, {})
+                        .get("ready", False),
+                    )
+                )
+            stack.enter_context(worker)
+
+    def complete(prompt: list[int], *, timeout: float = 10) -> tuple[int, int]:
+        response = send_request(
+            f"{base_url}/v1/completions",
+            {
+                "model": model,
+                "prompt": prompt,
+                "max_tokens": 1,
+                **router_nvext_extra_body(["worker_id"]),
+            },
+            timeout=timeout,
+        )
+        assert response.status_code == 200, response.text
+        workers = require_router_worker_id(response.json())
+        prefill = workers["prefill_worker_id"]
+        decode = workers["decode_worker_id"]
+        assert isinstance(prefill, int) and isinstance(decode, int), workers
+        return prefill, decode
+
+    with (
+        DynamoFrontendProcess(
+            request,
+            frontend_port=ports.frontend_port,
+            router_mode="kv",
+            extra_args=[
+                *transport_args,
+                "--http-host",
+                "127.0.0.1",
+                "--namespace-prefix",
+                "sglang-rollout-",
+                "--router-kv-events",
+                "--router-track-prefill-tokens",
+                "--router-temperature",
+                "0",
+            ],
+            extra_env={
+                **runtime_env,
+                "DYN_NAMESPACE_PREFIX_STRICT": "0",
+                "DYN_SGLANG_ENABLE_GENERATE": "1",
+                "DYN_ROUTER_KV_AWARE_WORKERSET_SELECTION": "1",
+            },
+        ),
+        ExitStack() as workers,
+    ):
+        start_pair(workers, "sglang-rollout-ordinary", 0, native=False)
+        wait_for_http_completions_ready(frontend_port=ports.frontend_port, model=model)
+        # Fill two complete KV blocks per prompt before a second pair can accept requests.
+        prompts = [list(range(start, start + 129)) for start in range(1000, 2440, 160)]
+        ordinary_pair = complete(prompts[0])
+        for prompt in prompts[1:]:
+            assert complete(prompt) == ordinary_pair
+
+        start_pair(workers, "sglang-rollout-native", 2, native=True)
+        native = stream_generate(
+            frontend_port=ports.frontend_port,
+            body={
+                "rid": request_id,
+                "input_ids": prompts[0],
+                "sampling_params": {"max_new_tokens": len(native_ids)},
+                "return_logprob": True,
+            },
+            timeout=10,
+        )
+        assert assert_native_stream(native, prompt_tokens=len(prompts[0])) == native_ids
+
+        # A comparison that exceeds 50 ms falls back to the initially selected pair.
+        # Use a fresh warm prefix on each retry so a fallback cannot warm both pairs.
+        deadline = time.monotonic() + 10
+        observed = []
+        for prompt in prompts[1:]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            observed.append(complete(prompt, timeout=remaining))
+            if observed[-1] == ordinary_pair:
+                break
+        assert (
+            ordinary_pair in observed
+        ), f"Expected {ordinary_pair}, observed {observed}"

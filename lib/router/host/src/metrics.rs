@@ -1142,8 +1142,7 @@ dynamo_frontend_router_queue_pending_requests{model=\"model\",policy_class=\"def
         );
     }
 
-    #[test]
-    fn test_routing_overhead_saturating_sub() {
+    fn routing_overhead_metrics() -> RoutingOverheadMetrics {
         let buckets = prometheus::exponential_buckets(0.0001, 2.0, 18).unwrap();
         let make = |name: &str| {
             prometheus::Histogram::with_opts(
@@ -1151,7 +1150,7 @@ dynamo_frontend_router_queue_pending_requests{model=\"model\",policy_class=\"def
             )
             .unwrap()
         };
-        let metrics = RoutingOverheadMetrics {
+        RoutingOverheadMetrics {
             block_hashing: make("test_block_hashing_ms"),
             indexer_find_matches: make("test_find_matches_ms"),
             seq_hashing: make("test_seq_hashing_ms"),
@@ -1163,8 +1162,30 @@ dynamo_frontend_router_queue_pending_requests{model=\"model\",policy_class=\"def
                 "test",
             )
             .unwrap(),
-        };
+        }
+    }
 
+    #[test]
+    fn routing_overhead_includes_reused_pool_lookup_once() {
+        let metrics = routing_overhead_metrics();
+        let lookup = Duration::from_millis(30);
+        let admission = Duration::from_millis(1);
+        metrics.observe(
+            Duration::ZERO,
+            Duration::ZERO,
+            lookup,
+            None,
+            lookup,
+            lookup + admission,
+        );
+        assert_eq!(metrics.total.get_sample_sum(), 31.0);
+        assert_eq!(metrics.indexer_find_matches.get_sample_sum(), 30.0);
+        assert_eq!(metrics.scheduling.get_sample_sum(), 1.0);
+    }
+
+    #[test]
+    fn test_routing_overhead_saturating_sub() {
+        let metrics = routing_overhead_metrics();
         // Out-of-order cumulative durations: each phase < previous (would panic without saturating_sub)
         metrics.observe(
             Duration::from_millis(10),

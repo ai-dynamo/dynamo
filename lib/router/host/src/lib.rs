@@ -50,7 +50,7 @@ use dynamo_runtime::{
 };
 use dynamo_scheduler::host::{
     BookingHandle, CacheHitEstimates, CacheHitWeights, KvSchedulerError, OverlapAnalysis,
-    OverloadedWorkerProvider, PotentialLoad, PrefillLoadEstimator, PromptView,
+    OverloadedWorkerProvider, PotentialLoad, PrefillLoadEstimator, PrefillLookup, PromptView,
     RejectThresholdsProvider, RouterConfigOverride, RoutingConstraints, Selected,
     SelectionAdmission, SelectionError, SelectionOperation, SelectionOutcome, SelectionRun,
     SessionBinding, SharedKvCache, TrackingHashAlgorithm, TrackingHashContext, TrackingHashScope,
@@ -807,6 +807,9 @@ impl dynamo_scheduler::host::KvEventIngress for DirectKvIngress {
 /// A KvRouter only decides which worker you should use. It doesn't send you there.
 /// TODO: Rename this to indicate it only selects a worker, it does not route.
 pub struct KvRouter {
+    /// Resolve the startup policy once. A runtime replacement separately invalidates
+    /// the scheduler's original candidate preparer.
+    default_prefill_policy: bool,
     pub(crate) admission_policy: Option<Arc<crate::lora_routing::LoraKvPolicy>>,
     indexer: Indexer,
     selection: embedded::EmbeddedSelection,
@@ -1161,6 +1164,11 @@ impl KvRouter {
         tracing::info!("KV Routing initialized");
         let cancellation_token = cancellation_guard.disarm();
         Ok(Self {
+            default_prefill_policy: worker_type == WorkerType::Prefill
+                && matches!(
+                    kv_router_config.selected_worker_selection_policy_instance_for(worker_type),
+                    Ok(None)
+                ),
             admission_policy,
             indexer,
             selection,
@@ -1619,7 +1627,8 @@ impl KvRouter {
         lora_policy: Option<dynamo_lora::policy::RequestPolicy>,
         needs_uncached_prefill: bool,
     ) -> anyhow::Result<AdmittedFindBestMatchOutcome> {
-        let start = Instant::now();
+        // A reused lookup predates admission. Count the comparison once, even on fallback.
+        let start = PrefillLookup::comparison_started().unwrap_or_else(Instant::now);
         if update_states && context_id.is_none() {
             anyhow::bail!("context_id must be provided if update_states is true");
         }
@@ -2547,7 +2556,7 @@ mod tests {
         }))
     }
 
-    async fn make_test_component(name: &str) -> dynamo_runtime::component::Component {
+    pub(super) async fn make_test_component(name: &str) -> dynamo_runtime::component::Component {
         let runtime = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
             .await
