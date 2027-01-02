@@ -56,11 +56,6 @@ helm install aws-efa-k8s-device-plugin \
   eks/aws-efa-k8s-device-plugin
 ```
 
-**Or raw manifest (from [aws-samples/aws-efa-eks](https://github.com/aws-samples/aws-efa-eks)):**
-
-```bash
-kubectl apply -f https://raw.githubusercontent.com/aws-samples/aws-efa-eks/main/manifest/efa-k8s-device-plugin.yml
-```
 
 Wait for the device plugin pods to start on every EFA-capable node:
 
