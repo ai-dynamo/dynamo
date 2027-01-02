@@ -36,7 +36,7 @@ use tokio_rustls::TlsConnector;
 
 type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
 type BoxWrite = Box<dyn AsyncWrite + Unpin + Send>;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::codec::FramedRead;
 
@@ -156,8 +156,33 @@ impl TcpRequestConfig {
 struct PendingRequest {
     /// Request frame split into header and payload chunks.
     frame: TcpRequestFrame,
-    /// Oneshot channel to send response back to caller
-    response_tx: oneshot::Sender<Result<Bytes>>,
+    waiter: ResponseWaiter,
+}
+
+/// A slot follows the frame through the queue, write batch and response FIFO.
+/// Dropping the caller alone cannot free space still occupied by its frame.
+struct ResponseWaiter {
+    tx: oneshot::Sender<Result<Bytes>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl ResponseWaiter {
+    fn channel(permit: OwnedSemaphorePermit) -> (Self, oneshot::Receiver<Result<Bytes>>) {
+        let (tx, rx) = oneshot::channel();
+        let waiter = Self {
+            tx,
+            _permit: permit,
+        };
+        (waiter, rx)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    fn send(self, result: Result<Bytes>) {
+        let _ = self.tx.send(result);
+    }
 }
 
 /// Buffered TCP writer for header coalescing and chunked payload writes.
@@ -289,23 +314,11 @@ impl TcpWriteBuffer {
     }
 }
 
-/// RAII guard that decrements the inflight counter on drop.
-///
-/// Guarantees `fetch_sub` runs on ALL exit paths from `send_request`:
-/// - Normal return (success or `?` propagation)
-/// - `tokio::time::timeout` cancellation (future dropped mid-await)
-/// - Any other future drop (e.g., `select!` branch cancellation)
-///
-/// Without this guard, a timeout drops the future at `response_rx.await`
-/// and the `fetch_sub` below it is never reached, permanently inflating
-/// the inflight counter and poisoning `available_capacity()`.
-struct InflightGuard(Arc<AtomicU64>);
+/// Keep the live caller count accurate even when the request future is dropped.
+struct InflightGuard<'a>(&'a AtomicU64);
 
-impl Drop for InflightGuard {
+impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
-        // Release: pairs with the Acquire loads in available_capacity() and
-        // cleanup_idle_hosts() so the decrement is visible to any reader that
-        // subsequently observes the updated counter value.
         self.0.fetch_sub(1, Ordering::Release);
     }
 }
@@ -350,8 +363,8 @@ impl Drop for ConnectingGuard<'_> {
 /// Design: SegQueue submit → batched writer task → reader task → oneshot response
 /// - Callers push to SegQueue (lock-free, ~20-40ns)
 /// - Writer task drains queue into chunk vectors, preserving payload Bytes
-/// - Reader task uses framed codec, pops response_tx from SegQueue
-/// - FIFO ordering: writer pushes ALL response_txs AFTER write_all succeeds
+/// - Reader task uses framed codec, pops the next waiter from SegQueue
+/// - FIFO ordering: the writer publishes waiters only after a successful flush
 struct TcpConnection {
     /// Lock-free queue for callers to submit requests
     submit_queue: Arc<SegQueue<PendingRequest>>,
@@ -367,16 +380,9 @@ struct TcpConnection {
     /// This closes the race where a request can enqueue after the final drain pass
     /// and then wait until the outer request timeout.
     closed: Arc<AtomicBool>,
-    /// Number of in-flight requests (for capacity heuristic)
-    inflight: Arc<AtomicU64>,
-    /// Max inflight for capacity heuristic (matches channel_buffer)
-    channel_buffer: usize,
-    /// Bounded admission semaphore (permits == channel_buffer).
-    /// Callers must acquire a permit before pushing to submit_queue,
-    /// enforcing channel_buffer as a hard limit and preventing unbounded
-    /// SegQueue growth and heap OOM under sustained overload.
-    /// Permit is held for the lifetime of the call and released on drop
-    /// (success, error via `?`, or timeout/cancel future drop).
+    /// Live callers, excluding cancelled requests that still have a FIFO slot.
+    inflight: AtomicU64,
+    /// Bounds queued and outstanding frames to channel_buffer.
     admission: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     post_enqueue_barrier: Option<Arc<tokio::sync::Barrier>>,
@@ -528,7 +534,6 @@ impl TcpConnection {
         let writer_notify = Arc::new(tokio::sync::Notify::new());
         let healthy = Arc::new(AtomicBool::new(true));
         let closed = Arc::new(AtomicBool::new(false));
-        let inflight = Arc::new(AtomicU64::new(0));
         let admission = Arc::new(tokio::sync::Semaphore::new(channel_buffer));
 
         // Spawn writer task (vectored writes over header/body chunks)
@@ -587,8 +592,7 @@ impl TcpConnection {
             reader_handle: Arc::new(reader_handle),
             healthy,
             closed,
-            inflight,
-            channel_buffer,
+            inflight: AtomicU64::new(0),
             admission,
             #[cfg(test)]
             post_enqueue_barrier: None,
@@ -653,21 +657,19 @@ impl TcpConnection {
     /// cleaned up, and callers receive a RecvError caught by the outer timeout.
     fn drain_pending(submit_queue: &SegQueue<PendingRequest>) {
         while let Some(req) = submit_queue.pop() {
-            let _ = req
-                .response_tx
-                .send(Err(anyhow::anyhow!("Connection closed")));
+            req.waiter.send(Err(anyhow::anyhow!("Connection closed")));
         }
     }
 
     /// Drain committed response waiters when the reader determines that no more
     /// responses can ever arrive on this connection.
     fn drain_response_waiters(
-        response_queue: &SegQueue<oneshot::Sender<Result<Bytes>>>,
+        response_queue: &SegQueue<ResponseWaiter>,
         err_msg: impl Into<String>,
     ) {
         let err_msg = err_msg.into();
         while let Some(tx) = response_queue.pop() {
-            let _ = tx.send(Err(anyhow::anyhow!("{}", err_msg)));
+            tx.send(Err(anyhow::anyhow!("{}", err_msg)));
         }
     }
 
@@ -680,7 +682,7 @@ impl TcpConnection {
     /// the socket. The protocol wire format is unchanged: each request is still
     /// `[header][payload]`.
     ///
-    /// Flush-boundary tracking: response_txs are held locally during the write
+    /// Flush-boundary tracking: waiters are held locally during the write
     /// phase and only pushed to response_queue after the batch write succeeds.
     /// - On write error, callers in the current batch get immediate errors
     ///   (not "Connection closed" via drain_pending)
@@ -691,14 +693,14 @@ impl TcpConnection {
     async fn writer_task(
         mut write_half: BoxWrite,
         submit_queue: Arc<SegQueue<PendingRequest>>,
-        response_queue: Arc<SegQueue<oneshot::Sender<Result<Bytes>>>>,
+        response_queue: Arc<SegQueue<ResponseWaiter>>,
         notify: Arc<tokio::sync::Notify>,
         healthy: Arc<AtomicBool>,
         closed: Arc<AtomicBool>,
     ) -> Result<()> {
         // Hoisted outside the loop to reuse allocations across drain cycles.
         let mut write_buf = TcpWriteBuffer::new();
-        let mut response_batch: Vec<oneshot::Sender<Result<Bytes>>> = Vec::with_capacity(64);
+        let mut response_batch: Vec<ResponseWaiter> = Vec::with_capacity(64);
         let trace = latency_trace_enabled();
 
         // Latency instrumentation accumulators
@@ -731,9 +733,14 @@ impl TcpConnection {
                 response_batch.clear();
                 let mut count = 0usize;
                 while let Some(req) = submit_queue.pop() {
+                    // Only skip unsent frames. Once writing starts, even a cancelled
+                    // request needs its FIFO slot to consume the corresponding ACK.
+                    if req.waiter.is_cancelled() {
+                        continue;
+                    }
                     count += 1;
                     write_buf.push_frame(req.frame);
-                    response_batch.push(req.response_tx);
+                    response_batch.push(req.waiter);
                     if write_buf.is_full() {
                         break;
                     }
@@ -744,7 +751,7 @@ impl TcpConnection {
                 }
 
                 // Phase 1: write request chunks without flattening payload bodies.
-                // response_txs stay local — they are NOT in response_queue yet.
+                // Waiters stay local — they are NOT in response_queue yet.
                 let write_start = if trace {
                     Some(std::time::Instant::now())
                 } else {
@@ -760,7 +767,7 @@ impl TcpConnection {
                     write_buf.clear();
                     let err_msg = format!("Write failed: {}", e);
                     for tx in response_batch.drain(..) {
-                        let _ = tx.send(Err(anyhow::anyhow!("{}", err_msg)));
+                        tx.send(Err(anyhow::anyhow!("{}", err_msg)));
                     }
                     return Err(e.into());
                 }
@@ -775,7 +782,7 @@ impl TcpConnection {
                     write_buf.clear();
                     let err_msg = format!("Flush failed: {}", e);
                     for tx in response_batch.drain(..) {
-                        let _ = tx.send(Err(anyhow::anyhow!("{}", err_msg)));
+                        tx.send(Err(anyhow::anyhow!("{}", err_msg)));
                     }
                     return Err(e.into());
                 }
@@ -783,7 +790,7 @@ impl TcpConnection {
                 debug_assert!(write_buf.is_empty());
 
                 // Phase 3: write_all + flush succeeded — data is committed to the
-                // wire. NOW push response_txs to response_queue so the reader can
+                // wire. Push waiters to response_queue so the reader can
                 // match them with incoming responses.
                 for tx in response_batch.drain(..) {
                     response_queue.push(tx);
@@ -840,13 +847,13 @@ impl TcpConnection {
         result
     }
 
-    /// Reader task: reads responses using framed codec, pops response_tx from SegQueue.
+    /// Reader task: reads responses using framed codec, pops the next waiter from SegQueue.
     ///
     /// On exit (clean close or error), sets `healthy=false` and wakes the writer
     /// via `writer_notify` so it can detect reader death and drain pending callers.
     async fn reader_task(
         read_half: BoxRead,
-        response_queue: Arc<SegQueue<oneshot::Sender<Result<Bytes>>>>,
+        response_queue: Arc<SegQueue<ResponseWaiter>>,
         healthy: Arc<AtomicBool>,
         writer_notify: Arc<tokio::sync::Notify>,
     ) -> Result<()> {
@@ -876,11 +883,11 @@ impl TcpConnection {
                         healthy.store(false, Ordering::Relaxed);
                         writer_notify.notify_one();
                     }
-                    let _ = tx.send(Ok(response_msg.data));
+                    tx.send(Ok(response_msg.data));
                 }
                 Err(e) => {
                     let err_msg = format!("Failed to decode response: {}", e);
-                    let _ = tx.send(Err(anyhow::anyhow!("{}", err_msg)));
+                    tx.send(Err(anyhow::anyhow!("{}", err_msg)));
                     healthy.store(false, Ordering::Relaxed);
                     Self::drain_response_waiters(
                         &response_queue,
@@ -921,20 +928,16 @@ impl TcpConnection {
             None
         };
 
-        // Bounded admission keeps queued and in-flight frames at or below
-        // channel_buffer. The permit is released on every return, error, and
-        // cancellation path.
-        let _permit = self
+        let permit = self
             .admission
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| anyhow::anyhow!("Connection closed (admission gate shut)"))?;
 
         // Header serialization stays inside the admission bound. The payload
         // remains in its original Bytes allocation.
         let frame = request.into_frame().map_err(invalid_request_error)?;
-
-        let (response_tx, response_rx) = oneshot::channel();
 
         // Re-check health: the connection may have gone unhealthy while we
         // were waiting for a permit.  Fail fast so the caller can retry on a
@@ -946,19 +949,12 @@ impl TcpConnection {
             anyhow::bail!("Connection closed (writer exited)");
         }
 
-        // Increment inflight and attach a RAII guard that decrements it on ALL
-        // exit paths: normal return, `?` propagation, tokio::time::timeout
-        // cancellation, or any other future drop.  Without the guard a timeout
-        // drops the future at response_rx.await and fetch_sub is never reached,
-        // permanently inflating the counter and poisoning available_capacity().
-        // Release: symmetric with the Release in InflightGuard::drop so that
-        // Acquire loads in available_capacity() see a consistent value.
+        // Idle cleanup tracks live callers independently of outstanding frames.
         self.inflight.fetch_add(1, Ordering::Release);
-        let _inflight_guard = InflightGuard(self.inflight.clone());
+        let _inflight_guard = InflightGuard(&self.inflight);
 
-        // Lock-free submit: ~20-40ns
-        self.submit_queue
-            .push(PendingRequest { frame, response_tx });
+        let (waiter, response_rx) = ResponseWaiter::channel(permit);
+        self.submit_queue.push(PendingRequest { frame, waiter });
 
         #[cfg(test)]
         if let Some(barrier) = &self.post_enqueue_barrier {
@@ -980,9 +976,6 @@ impl TcpConnection {
             }
         }
 
-        // Await response. On timeout the enclosing future is dropped here:
-        // `_inflight_guard` drops → fetch_sub(Release) runs automatically.
-        // `_permit` drops     → semaphore slot is released automatically.
         let result = response_rx
             .await
             .map_err(|_| anyhow::anyhow!("Reader task closed"))?;
@@ -1008,10 +1001,7 @@ impl TcpConnection {
 
     /// Available capacity (advisory, for cold path growth heuristic)
     fn available_capacity(&self) -> usize {
-        // Acquire: pairs with Release in fetch_add/InflightGuard::drop so we
-        // observe the most recently committed inflight value from any thread.
-        let inflight = self.inflight.load(Ordering::Acquire) as usize;
-        self.channel_buffer.saturating_sub(inflight)
+        self.admission.available_permits()
     }
 }
 
@@ -1167,6 +1157,30 @@ impl HostPool {
         self.ensure_capacity_or_heal(connect_limiter).await
     }
 
+    /// Publish under the LRU lock so a concurrent dial or prune cannot put a
+    /// retired connection back into the snapshot.
+    fn publish_snapshot(
+        &self,
+        lru: &LruCache<u64, Arc<TcpConnection>>,
+    ) -> Arc<Vec<Arc<TcpConnection>>> {
+        let snapshot = Arc::new(lru.iter().map(|(_, c)| c.clone()).collect());
+        self.snapshot.store(Arc::clone(&snapshot));
+        snapshot
+    }
+
+    /// Stop new checkouts without stopping the reader or writer. Outstanding
+    /// requests keep their own Arcs until the last one drops the connection.
+    fn retire(&self, conn: &Arc<TcpConnection>) {
+        let mut lru = self.lru.lock();
+        let id = lru
+            .iter()
+            .find_map(|(&id, c)| Arc::ptr_eq(c, conn).then_some(id));
+        if let Some(id) = id {
+            lru.pop(&id);
+            self.publish_snapshot(&lru);
+        }
+    }
+
     /// Determine if the pool should grow
     fn should_grow(healthy: &[Arc<TcpConnection>], max_connections: usize) -> bool {
         if healthy.is_empty() {
@@ -1185,7 +1199,7 @@ impl HostPool {
         connect_limiter: &tokio::sync::Semaphore,
     ) -> Result<Arc<TcpConnection>> {
         // --- Phase A: lock LRU, prune, decide, build snapshot, unlock ---
-        let (need_connect, new_snap) = {
+        let need_connect = {
             let mut lru = self.lru.lock();
 
             // Prune unhealthy (evicted Arcs stay alive for in-flight holders)
@@ -1198,14 +1212,9 @@ impl HostPool {
                 lru.pop(&k);
             }
 
-            let snap: Vec<Arc<TcpConnection>> = lru.iter().map(|(_, c)| c.clone()).collect();
-            let grow = Self::should_grow(&snap, self.max_connections);
-            (grow, snap)
+            let snapshot = self.publish_snapshot(&lru);
+            Self::should_grow(&snapshot, self.max_connections)
         };
-        // LRU lock released here
-
-        // Atomic snapshot update (no RwLock!)
-        self.snapshot.store(Arc::new(new_snap.clone()));
 
         // Re-check the snapshot for a usable connection. When need_connect
         // is true, require available_capacity() > 0 to avoid returning a
@@ -1226,15 +1235,9 @@ impl HostPool {
             }
         }
 
-        if !need_connect {
-            anyhow::bail!(
-                "No healthy TCP connection to {} and pool at capacity ({})",
-                self.addr,
-                self.max_connections
-            );
-        }
-
         // --- Phase B: connect (no locks held, CAS gate prevents stampede) ---
+        // A concurrent timeout can retire the last connection after Phase A,
+        // so retry the dial even if the pool looked full before the recheck.
         let dials_before = self.dial_outcome.load(Ordering::Acquire);
         // Bounded retry loop instead of recursion
         for retry in 0..MAX_CONNECT_RETRIES {
@@ -1296,10 +1299,7 @@ impl HostPool {
                             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
                             lru.put(id, new_conn.clone());
 
-                            let snap: Vec<Arc<TcpConnection>> =
-                                lru.iter().map(|(_, c)| c.clone()).collect();
-                            drop(lru);
-                            self.snapshot.store(Arc::new(snap));
+                            self.publish_snapshot(&lru);
                         }
 
                         self.connect_notify.notify_waiters();
@@ -1790,6 +1790,9 @@ impl RequestPlaneClient for TcpRequestClient {
                 Err(cannot_connect_error(addr, e))
             }
             Err(_) => {
+                if let Some(host) = self.pool.hosts.get(&addr) {
+                    host.retire(&conn);
+                }
                 self.stats.errors.fetch_add(1, Ordering::Relaxed);
                 TCP_ERRORS_TOTAL.inc();
                 tracing::warn!("TCP request timeout to {}", addr);
@@ -1986,9 +1989,11 @@ mod tests {
         let healthy = Arc::new(AtomicBool::new(true));
         let writer_notify = Arc::new(tokio::sync::Notify::new());
 
-        let (first_tx, first_rx) = oneshot::channel();
-        let (cancelled_tx, cancelled_rx) = oneshot::channel();
-        let (last_tx, last_rx) = oneshot::channel();
+        let admission = Arc::new(tokio::sync::Semaphore::new(3));
+        let channel = || ResponseWaiter::channel(admission.clone().try_acquire_owned().unwrap());
+        let (first_tx, first_rx) = channel();
+        let (cancelled_tx, cancelled_rx) = channel();
+        let (last_tx, last_rx) = channel();
         queue.push(first_tx);
         queue.push(cancelled_tx);
         queue.push(last_tx);
@@ -2321,6 +2326,196 @@ mod tests {
                 break;
             }
         }
+    }
+
+    // Keep the first peer under test control. Only a replacement socket will echo.
+    async fn client_with_silent_peer() -> (TcpRequestClient, String, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpRequestClient::with_config(TcpRequestConfig {
+            request_timeout: Duration::from_millis(150),
+            pool_size: 1,
+            channel_buffer: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        client.pool.get_connection(addr).await.unwrap();
+        let (first, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                echo_requests(stream).await;
+            }
+        });
+        (client, format!("{addr}/test"), first)
+    }
+
+    #[tokio::test]
+    async fn timeout_replaces_silent_connection() {
+        let (mut client, address, mut first) = client_with_silent_peer().await;
+        let mut decoder = crate::codec::ZeroCopyTcpDecoder::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // Submit once, then leave the timeout unpolled until the peer has the frame.
+            let mut pending = client.send_request(
+                address.clone(),
+                Bytes::from_static(b"first"),
+                Headers::new(),
+            );
+            assert!(futures::poll!(&mut pending).is_pending());
+            let request = decoder.read_message(&mut first).await.unwrap();
+            assert_eq!(request.payload(), "first");
+            assert!(match_error_chain(
+                pending.await.unwrap_err().as_ref(),
+                &[ErrorType::ConnectionTimeout],
+                &[]
+            ));
+            // No further checkout or client drop should be needed to free the socket.
+            assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+
+            client.config.request_timeout = Duration::from_secs(5);
+            for i in 2..=5 {
+                let payload = Bytes::from(i.to_string());
+                let response = client
+                    .send_request(address.clone(), payload.clone(), Headers::new())
+                    .await
+                    .unwrap();
+                assert_eq!(response, payload);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeout_preserves_inflight_request_while_replacing_connection() {
+        use crate::codec::{TcpResponseMessage, ZeroCopyTcpDecoder};
+
+        let (mut client, address, mut first) = client_with_silent_peer().await;
+        let mut decoder = ZeroCopyTcpDecoder::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // Start A, but only poll its timeout again once both frames are on the wire.
+            let mut a =
+                client.send_request(address.clone(), Bytes::from_static(b"A"), Headers::new());
+            assert!(futures::poll!(&mut a).is_pending());
+            let conn = client
+                .pool
+                .get_connection(first.local_addr().unwrap())
+                .await
+                .unwrap();
+            let b = tokio::spawn(async move {
+                // B has the longer outer deadline.
+                conn.send_request_message(TcpRequestMessage::new(
+                    "test".into(),
+                    Bytes::from_static(b"B"),
+                ))
+                .await
+            });
+            for expected in ["A", "B"] {
+                let msg = decoder.read_message(&mut first).await.unwrap();
+                assert_eq!(msg.payload(), expected);
+            }
+            assert!(match_error_chain(
+                a.await.unwrap_err().as_ref(),
+                &[ErrorType::ConnectionTimeout],
+                &[]
+            ));
+            client.config.request_timeout = Duration::from_secs(5);
+            let c = client
+                .send_request(address, Bytes::from_static(b"C"), Headers::new())
+                .await;
+
+            // Both frames were written, so A's late reply must still consume its FIFO slot.
+            for payload in [b"A", b"B"] {
+                let ack = TcpResponseMessage::new(Bytes::from_static(payload))
+                    .encode()
+                    .unwrap();
+                first.write_all(&ack).await.unwrap();
+            }
+            assert_eq!(b.await.unwrap().unwrap(), "B");
+            assert_eq!(c.unwrap(), "C");
+            assert_eq!(
+                first.read(&mut [0]).await.unwrap(),
+                0,
+                "drained socket still open"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeout_bounds_submit_queue_when_peer_stops_reading() {
+        const LIMIT: usize = 4;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        socket2::SockRef::from(&listener)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        let conn = TcpConnection::connect(
+            listener.local_addr().unwrap(),
+            Duration::from_secs(1),
+            LIMIT,
+        )
+        .await
+        .unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        // Exercise cancellation on one blocked writer independently of pool replacement.
+        tokio::time::pause();
+        let payload = Bytes::from(vec![0; 4 * 1024 * 1024]);
+        for i in 0..30 {
+            if i >= LIMIT {
+                assert_eq!(
+                    conn.available_capacity(),
+                    0,
+                    "expected to wait for admission"
+                );
+            }
+            let request = TcpRequestMessage::new("test".into(), payload.clone());
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                conn.send_request_message(request),
+            )
+            .await
+            .expect_err("peer never replied");
+            assert!(conn.submit_queue.len() + conn.available_capacity() <= LIMIT);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_submission_is_skipped_before_writing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let conn =
+            TcpConnection::connect(listener.local_addr().unwrap(), Duration::from_secs(1), 1)
+                .await
+                .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let send = |payload| {
+            conn.send_request_message(TcpRequestMessage::new(
+                "test".into(),
+                Bytes::from_static(payload),
+            ))
+        };
+
+        // Drop the future before the writer can run on this current-thread runtime.
+        {
+            let mut cancelled = std::pin::pin!(send(b"cancelled"));
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            assert_eq!(conn.submit_queue.len(), 1);
+        }
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (response, ()) = tokio::join!(send(b"live"), async {
+                let mut decoder = crate::codec::ZeroCopyTcpDecoder::new();
+                let msg = decoder.read_message(&mut peer).await.unwrap();
+                assert_eq!(msg.payload(), "live");
+                let ack = crate::codec::TcpResponseMessage::new(msg.payload())
+                    .encode()
+                    .unwrap();
+                peer.write_all(&ack).await.unwrap();
+            });
+            assert_eq!(response.unwrap(), "live");
+        })
+        .await
+        .unwrap();
+        assert_eq!(conn.admission.available_permits(), 1);
     }
 
     /// Helper: spawn a mock TCP server that echoes requests.
