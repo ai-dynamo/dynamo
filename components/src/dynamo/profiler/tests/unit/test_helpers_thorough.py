@@ -396,3 +396,25 @@ class TestLayoutLargerThanTheBudget:
     def test_load_match_reports_that_no_layout_fits(self):
         with pytest.raises(ValueError, match="No profiled layout fits 8 GPUs"):
             self._pick(8)
+
+
+@pytest.mark.parametrize("mode", ["default", "load_match"])
+@pytest.mark.parametrize(
+    ("target_ttft", "expected_ttft"), [(200.0, 200.0), (50.0, 400.0)]
+)
+def test_thorough_ttft_target_and_fallback(mode, target_ttft, expected_ttft):
+    prefill, decode = _layout_dfs(1, 2)
+    dgdr = _make_dgdr(
+        workload=WorkloadSpec(isl=4000, osl=1000, requestRate=0.1),
+        sla=SLASpec(ttft=target_ttft, itl=50.0),
+    )
+
+    result = _pick_thorough_best_config(
+        prefill, decode, mode, target_ttft, 50.0, None, 8, dgdr
+    )
+
+    # When neither layout meets TTFT, keep the original throughput or load ranking.
+    assert not result["best_config_df"].empty
+    best = result["best_config_df"].iloc[0]
+    assert best["ttft"] == pytest.approx(expected_ttft)
+    assert best["tpot"] <= 50.0
