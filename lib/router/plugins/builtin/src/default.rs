@@ -3,6 +3,7 @@
 
 //! The default KV policy, composed from a scorer and a picker using the public plugin API.
 
+mod admission;
 mod kvcr;
 mod parameters;
 mod scorer;
@@ -143,14 +144,16 @@ fn role_parameters(
     parameters: PolicyParameters,
 ) -> PolicyParameters {
     let is_plain_decode = role == WorkerType::Decode && !config.conditional_disagg_enabled();
-    // Plain decode has no cache inputs; expose its effective startup values so runtime
-    // attempts to enable any cache credit are rejected by the input-capability check.
+    // Plain decode has no cache inputs and no prefill to admit; expose its effective startup
+    // values so runtime attempts to enable any cache credit or shortest-prefill-first pricing
+    // are rejected by the input-capability check.
     if is_plain_decode {
         PolicyParameters {
             overlap_score_credit: 0.0,
             host_cache_hit_weight: 0.0,
             disk_cache_hit_weight: 0.0,
             shared_cache_multiplier: 0.0,
+            prefill_small_request_tokens: 0.0,
             ..parameters
         }
     } else {
