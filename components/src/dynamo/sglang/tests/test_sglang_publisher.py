@@ -776,7 +776,7 @@ def test_nonleader_kv_publishers_use_the_leaders_media_mode(
         nnodes=2,
         node_rank=1,
         language_model_only=language_model_only,
-        get_model_config=lambda: SimpleNamespace(is_multimodal=multimodal),
+        _model_config=SimpleNamespace(is_multimodal=multimodal),
     )
     config = SimpleNamespace(
         server_args=server_args,
@@ -1069,7 +1069,7 @@ async def test_every_pure_dp_scheduler_reaches_the_metrics_socket(
     """SGLang gives each pure-DP scheduler a fresh ``metrics_ipc_name`` and keeps
     only ``instance_id``; the scheduler wrapper must make every rank's metrics
     reach the PULL socket the publisher binds from the parent ``port_args``."""
-    monkeypatch.setattr(sglang_compat, "sglang_resolved_view", None)
+    monkeypatch.setattr(sglang_compat, "sglang_resolved_view", lambda sa: sa)
     instance_id = uuid.uuid4().hex[:12]
     server_args = SimpleNamespace(
         dp_size=2, enable_dp_attention=False, nnodes=1, node_rank=0, page_size=16

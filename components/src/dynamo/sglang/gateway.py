@@ -17,7 +17,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import types
 from typing import Awaitable, Callable, Optional
 
 import sglang as sgl
@@ -48,29 +47,6 @@ DIRECT_ENGINE_WORKER_FLAGS = (
     "multimodal_worker",
     "diffusion_worker",
 )
-
-
-class GatewayEngine:
-    """What the request handlers need from an ``sgl.Engine``.
-
-    A child never owns scheduler processes; it only holds a ``TokenizerWorker`` bound
-    to the parent's router. ``Engine.async_generate`` only touches
-    ``self.tokenizer_manager``, so it can be reused unchanged.
-    """
-
-    def __init__(self, tokenizer_manager, server_args, port_args, scheduler_info):
-        self.tokenizer_manager = tokenizer_manager
-        self.server_args = server_args
-        self.port_args = port_args
-        self._scheduler_init_result = types.SimpleNamespace(
-            scheduler_infos=[scheduler_info]
-        )
-
-    async_generate = sgl.Engine.async_generate
-    _resolve_routed_dp_rank = sgl.Engine._resolve_routed_dp_rank
-
-    def shutdown(self):
-        pass
 
 
 def is_gateway_child() -> bool:
@@ -146,22 +122,6 @@ def validate_gateway_mode(server_args, dynamo_args, count: int) -> None:
             f"({SNAPSHOT_CONTROL_DIR_ENV} is set): snapshot warmup needs a single "
             "tokenizer manager"
         )
-    routes = getattr(dynamo_args, "engine_routes", None)
-    if routes and getattr(sgl.Engine, "attach_tokenizer_worker", None) is None:
-        from dynamo.sglang.engine_routes import parse_engine_route_descriptors
-
-        engine_targets = [
-            d.path
-            for d in parse_engine_route_descriptors(routes)
-            if d.target == "engine"
-        ]
-        if engine_targets:
-            raise ValueError(
-                "gateway mode with engine-target --engine-routes "
-                f"({', '.join(engine_targets)}) needs an SGLang with "
-                "Engine.attach_tokenizer_worker; on this SGLang the gateway children "
-                "only expose the tokenizer manager"
-            )
 
 
 def reserve_system_port_for_children() -> None:
@@ -285,36 +245,12 @@ def build_gateway_engine():
     """Child side: join the parent's engine through a ``TokenizerWorker``."""
     parent_pid = int(os.environ[ENV_PARENT_PID])
     start_parent_watchdog(parent_pid)
-    attach = getattr(sgl.Engine, "attach_tokenizer_worker", None)
-    if attach is not None:
-        engine = attach(parent_pid)
-        logging.info(
-            "gateway child pid=%d attached via Engine.attach_tokenizer_worker",
-            os.getpid(),
-        )
-        return engine
-
-    from sglang.srt.managers.multi_tokenizer_mixin import read_from_shared_memory
-    from sglang.srt.runtime_context import publish
-
-    from dynamo.sglang._compat import get_tokenizer_worker_class
-
-    port_args, server_args, scheduler_info = read_from_shared_memory(
-        f"multi_tokenizer_args_{parent_pid}"
-    )
-    publish(server_args, role="tokenizer")
-    port_args.tokenizer_ipc_name = (
-        f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
-    )
-    tm = get_tokenizer_worker_class(server_args)(server_args, port_args)
-    tm.max_req_input_len = scheduler_info["max_req_input_len"]
-    tm.set_startup_time(scheduler_info["startup_time"])
+    engine = sgl.Engine.attach_tokenizer_worker(parent_pid)
     logging.info(
-        "gateway child pid=%d registered TokenizerWorker ipc=%s",
+        "gateway child pid=%d attached via Engine.attach_tokenizer_worker",
         os.getpid(),
-        port_args.tokenizer_ipc_name,
     )
-    return GatewayEngine(tm, server_args, port_args, scheduler_info)
+    return engine
 
 
 def _reap(proc: subprocess.Popen, timeout: Optional[float] = None) -> None:
