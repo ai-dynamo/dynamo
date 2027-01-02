@@ -3114,13 +3114,15 @@ impl ChoiceState {
             }
             UnifiedParserEvent::ToolCall(call) => {
                 let parser_index = call.tool_index + self.tool_index_offset;
-                let allocation = if self.family == KIMI_K3_UNIFIED_FAMILY
-                    && matches!(self.tool_output_mode, UnifiedToolOutputMode::Native)
-                {
-                    ToolIndexAllocation::Sequential
-                } else {
-                    ToolIndexAllocation::PreserveSource
-                };
+                // Harmony and Kimi can consume source indices without emitting a call.
+                let allocation =
+                    if matches!(self.family.as_str(), KIMI_K3_UNIFIED_FAMILY | "gpt_oss")
+                        && matches!(self.tool_output_mode, UnifiedToolOutputMode::Native)
+                    {
+                        ToolIndexAllocation::Sequential
+                    } else {
+                        ToolIndexAllocation::PreserveSource
+                    };
                 let tool_index = stable_tool_index(
                     parser_index,
                     &mut self.parser_tool_indices,
@@ -6860,6 +6862,31 @@ pub(crate) mod tests {
     }
 
     // Adapter token replay and public tool indices are outside the parser-only corpus.
+    #[test]
+    fn gpt_oss_numbers_visible_calls_in_first_delta_order() {
+        let mut state = ChoiceState::new(
+            "gpt_oss",
+            &to_v2_tools(Some(&weather_tools())),
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        for (event, index, first) in [
+            (partial_call_delta(1, Some("get_weather"), "{"), 0, true),
+            (call_delta(3, Some("get_weather"), "{}"), 1, true),
+            (call_delta(1, None, "}"), 0, false),
+            (call_delta(4, Some("get_weather"), "{}"), 2, true),
+        ] {
+            let choices = state.choices_for(&empty_choice(0), vec![event], true, None);
+            let call = &choices[0].delta.tool_calls.as_ref().unwrap()[0];
+            assert_eq!(call.index, index);
+            assert_eq!(call.id.is_some(), first);
+            assert_eq!(call.function.as_ref().unwrap().name.is_some(), first);
+        }
+    }
+
     #[test]
     fn gpt_oss_consumed_tool_body_keeps_later_call_indices_distinct() {
         let tools = to_v2_tools(Some(&weather_tools()));
