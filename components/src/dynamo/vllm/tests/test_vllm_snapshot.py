@@ -90,7 +90,9 @@ class _CheckpointLifecycleEngine:
         self.state, self.sleeping = "running", False
 
     async def wake_up(self):
-        pass
+        # A wake without tags brings back all memory; vLLM reports it awake.
+        self.sleeping = False
+        return True
 
     async def resume_generation(self):
         pass
