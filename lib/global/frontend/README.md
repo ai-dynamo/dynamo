@@ -338,10 +338,38 @@ per pool; requests in flight per pool; and the time to select a pool. With
   (storage was not consulted);
 - `affinity_store_writes_total` by `reason`: `create`, `move`, `refresh` or
   `repair`;
-- `affinity_cache_total` by whether the in-process cache answered a read.
+- `affinity_cache_total` by whether the in-process cache answered a read;
+- `pool_occupancy` by `pool`, `region`, and `kind` (`load`, `slots`, or `kv`,
+  where `kv` is used KV blocks over total KV blocks, scaled up proportionally
+  to all adjusted in-flight requests when generating requests are positive and
+  adjusted in-flight requests exceed generating requests, and omitted until a
+  fresh complete KV view is available), evaluated at scrape time for routable
+  pools with a frontend and omitted while a pool's load is unknown;
+- `pool_load_known` by `pool` and `region` (`1` when a fresh Relay serving-load
+  report provides request counts for the pool's model, or all reported models
+  when names differ, and positive `max_concurrency` across its producers,
+  unaffected by KV view completeness; `0` when the pool stays in the routing
+  snapshot with missing, expired, or zero-capacity load so affinity treats it
+  as full);
+- `pool_capacity` by `pool` and `region`, the `max_concurrency` that `slots`
+  occupancy is computed against (omitted while load is unknown).
+
+All three pool-load gauge families are rendered from the routing snapshot for
+pools with at least one frontend. Under `--relay-view-port` (every pool) or
+`--pool-relay` (every pool with a configured Relay), `RelayGatedPoolCatalog`
+keeps a pool in that snapshot while any live Relay view reports its model as
+ready and removes it once it loses its last live, model-ready Relay view, so
+all three families drop the pool's series rather than reporting
+`pool_load_known` as `0`. For pools gated on a Relay view, alert on expected
+series disappearing (for example with `absent_over_time`) in addition to
+`pool_load_known == 0`.
 
 The `pool` label is the pool's
-`<cluster>/<namespace>/<DGD name>` and `region` its region. On requests, `local`
+`<cluster>/<namespace>/<DGD name>` and `region` its region (for the three
+affinity pool-load gauges, if two distinct reachable pools share the same
+slash-joined display name and region, their `pool` labels append ` (<pool_id>)`
+or ` (<pool_id>#N)` while peers collide and revert to the plain display name
+when only one remains reachable). On requests, `local`
 says whether the pool is in `--region` (`unknown` without it), which gives the
 share of requests kept in the region. A request that fails over counts once
 for each pool it was sent to. Nothing is labelled from the request

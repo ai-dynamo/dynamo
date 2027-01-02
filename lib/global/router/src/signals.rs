@@ -3,11 +3,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dashmap::DashMap;
 use dynamo_global_common::PoolId;
 use parking_lot::RwLock;
+// The runtime's clock, so a paused test clock expires reports deterministically.
+use tokio::time::Instant;
 
 use crate::load::InFlightTracker;
 
@@ -58,6 +60,9 @@ pub struct PoolOccupancy {
     /// model the pool serves, from the selected Relay report. `None` when the
     /// Relay has no complete scheduler view.
     pub active_prefill_tokens: Option<u64>,
+    /// Requests the pool can run at once (`LoadReport::max_concurrency`)
+    /// that `slots` was computed against.
+    pub max_concurrency: u64,
 }
 
 /// What the load-aware selectors know about each pool besides the catalog:
@@ -221,8 +226,9 @@ impl PoolSignals {
             .report
             .max_concurrency
             .filter(|capacity| *capacity > 0)?;
-        let in_flight = (current.report.in_flight + self.in_flight.get(pool))
-            .saturating_sub(current.ours) as f64;
+        let in_flight = (u128::from(current.report.in_flight)
+            + u128::from(self.in_flight.get(pool)))
+        .saturating_sub(u128::from(current.ours)) as f64;
         let generating = current.report.generating as f64;
         let slots = in_flight / capacity as f64;
         let kv = sources
@@ -242,6 +248,7 @@ impl PoolSignals {
             slots,
             kv,
             active_prefill_tokens: current.report.active_prefill_tokens,
+            max_concurrency: capacity,
         })
     }
 
@@ -294,7 +301,10 @@ mod tests {
         signals.record_load(&blue, RELAY, half_full());
         // No KV view yet: the slots alone.
         let occupancy = signals.occupancy(&blue).unwrap();
-        assert_eq!((occupancy.load, occupancy.kv), (0.5, None));
+        assert_eq!(
+            (occupancy.load, occupancy.kv, occupancy.max_concurrency),
+            (0.5, None, 128)
+        );
 
         // Slot-bound: half the slots, and 1,000 of 16,384 KV blocks for 32
         // running requests (2,000 for all 64).
@@ -377,13 +387,15 @@ mod tests {
                 in_flight: 16,
                 generating: 8,
                 active_prefill_tokens: Some(12_000),
+                max_concurrency: Some(64),
                 ..half_full()
             },
         );
         signals.record_kv(&blue, other, 1000, 16384, window);
 
         let occupancy = signals.occupancy(&blue).unwrap();
-        assert_eq!(occupancy.slots, 16.0 / 128.0);
+        assert_eq!(occupancy.slots, 16.0 / 64.0);
+        assert_eq!(occupancy.max_concurrency, 64);
         assert_eq!(occupancy.kv, Some(2000.0 / 16384.0));
         assert_eq!(occupancy.active_prefill_tokens, Some(12_000));
         assert_eq!(signals.occupancy(&green).unwrap().slots, 0.5);
@@ -407,10 +419,11 @@ mod tests {
                 ..half_full()
             },
         );
-        let occupancy = signals.occupancy(&blue).unwrap();
-        assert_eq!(occupancy.slots, 0.5);
-        assert_eq!(occupancy.kv, Some(16000.0 / 16384.0));
-        assert_eq!(occupancy.active_prefill_tokens, Some(40_000));
+        let fallback = signals.occupancy(&blue).unwrap();
+        assert_eq!(fallback.slots, 0.5);
+        assert_eq!(fallback.max_concurrency, 128);
+        assert_eq!(fallback.kv, Some(16000.0 / 16384.0));
+        assert_eq!(fallback.active_prefill_tokens, Some(40_000));
 
         let restarted = RelaySource {
             runtime_id: RELAY.runtime_id,
@@ -483,5 +496,28 @@ mod tests {
         assert_eq!(signals.occupancy(&blue).unwrap().slots, 0.5);
         signals.forget_source(&blue, RELAY);
         assert!(signals.occupancy(&blue).is_none());
+    }
+
+    #[test]
+    fn occupancy_handles_u64_max_inflight_and_capacity_without_overflow() {
+        let in_flight = Arc::new(InFlightTracker::new());
+        let signals = PoolSignals::new(in_flight.clone());
+        let blue = pool("blue", "qwen", &["http://blue:8000"]).id;
+        let _local = in_flight.start(&blue);
+        signals.record_load(
+            &blue,
+            RELAY,
+            LoadReport {
+                in_flight: u64::MAX,
+                generating: u64::MAX,
+                max_concurrency: Some(u64::MAX),
+                active_prefill_tokens: None,
+                window: Duration::from_secs(20),
+            },
+        );
+        let occupancy = signals.occupancy(&blue).unwrap();
+        assert_eq!(occupancy.max_concurrency, u64::MAX);
+        assert!((occupancy.slots - 1.0).abs() < 1e-12);
+        assert!((occupancy.load - 1.0).abs() < 1e-12);
     }
 }
