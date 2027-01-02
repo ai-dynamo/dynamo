@@ -120,29 +120,35 @@ def test_bounded_discovery_persistence_gate(image, expected):
     assert lacks_bounded_discovery_persistence(image) is expected
 
 
-@pytest.mark.parametrize("scenario", ["embedding", "chat"])
+# The recovery branch does not read the scenario, and the gate test above
+# covers tag parsing, so one scenario and three images cover every branch.
 @pytest.mark.parametrize(
     "worker_image,listed,recovers",
     [
         ("wk:1.7.1", False, True),
         ("wk:1.7.1", True, False),
         ("wk:1.8.0", False, False),
-        ("wk:1.9.0-ci-abc", False, False),
     ],
 )
 async def test_unpublished_model_replaces_only_a_historical_worker(
-    monkeypatch, tmp_path, scenario, worker_image, listed, recovers
+    monkeypatch, tmp_path, worker_image, listed, recovers
 ):
+    scenario = "embedding"
     stalled, replacement = MagicMock(), MagicMock()
     stalled.name, replacement.name = "decode-old", "decode-new"
-    replacement.ready.return_value = True
+    # The deleted pod stays listed and Ready, and the replacement is not Ready
+    # on the first poll, so only a wait for a different Ready pod returns.
+    stalled.ready.return_value = True
+    replacement.ready.side_effect = [False, True]
     deployment = MagicMock()
     deployment._capture_discovery_state = AsyncMock()
 
     def get_pods(services):
         if services == ["Frontend"]:
             return {"Frontend": [MagicMock()]}
-        return {"decode": [replacement] if stalled.delete.called else [stalled]}
+        return {
+            "decode": [stalled, replacement] if stalled.delete.called else [stalled]
+        }
 
     deployment.get_pods.side_effect = get_pods
     model = MODELS[scenario][0]
@@ -150,6 +156,7 @@ async def test_unpublished_model_replaces_only_a_historical_worker(
     models.json.return_value = {"data": [{"id": model}] if listed else []}
     list_models = MagicMock(return_value=models)
     monkeypatch.setattr(suite.requests, "get", list_models)
+    monkeypatch.setattr(suite.asyncio, "sleep", AsyncMock())
     availability = MagicMock(side_effect=[False, True])
     monkeypatch.setattr(suite, "wait_for_model_availability", availability)
     check_api = MagicMock()
@@ -163,6 +170,7 @@ async def test_unpublished_model_replaces_only_a_historical_worker(
         )
         deployment._capture_discovery_state.assert_awaited_once()
         stalled.delete.assert_called_once()
+        assert replacement.ready.call_count == 2
         assert availability.call_count == 2
         check_api.assert_called_once()
     else:
@@ -171,7 +179,7 @@ async def test_unpublished_model_replaces_only_a_historical_worker(
         stalled.delete.assert_not_called()
         assert availability.call_count == 1
     # Current workers fail without querying the model list.
-    assert list_models.called is lacks_bounded_discovery_persistence(worker_image)
+    assert list_models.called is (worker_image == "wk:1.7.1")
 
 
 def test_matrix_uses_both_age_directions_without_candidate_controls():
