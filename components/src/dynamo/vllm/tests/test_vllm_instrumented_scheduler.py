@@ -227,27 +227,51 @@ def _install_test_capacity_preflight(stub, capacity=None):
         stub._bench_decode_capture_sizes = []
 
 
-def _make_request(status, num_tokens: int, num_computed_tokens: int = 0):
+_UNSET = object()
+
+
+def _make_request(
+    status,
+    num_tokens: int,
+    num_computed_tokens: int = 0,
+    kv_transfer_params: dict | None = None,
+    request_id: str = "req",
+):
     """Build a minimal stand-in for ``vllm.v1.request.Request``.
 
-    Only the three attributes read by ``_compute_queued`` are populated.
+    Populates the attributes read by ``_compute_queued``.
     """
     return SimpleNamespace(
+        request_id=request_id,
         status=status,
         num_tokens=num_tokens,
         num_computed_tokens=num_computed_tokens,
+        kv_transfer_params=kv_transfer_params,
     )
 
 
-def _run_compute_queued(waiting, kv_holding_waiting):
+def _run_compute_queued(
+    waiting,
+    kv_holding_waiting,
+    *,
+    async_kv_waiting=_UNSET,
+    connector=_UNSET,
+    remote_prefill_req_ids=_UNSET,
+):
     """Invoke the real ``InstrumentedScheduler._compute_queued`` on a stub.
 
     Bypasses ``__init__`` (which needs full vLLM config) and populates only
-    the two attributes the method reads.
+    the attributes the method reads.
     """
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
     stub.waiting = waiting
     stub.kv_holding_waiting = kv_holding_waiting
+    if async_kv_waiting is not _UNSET:
+        stub.async_kv_waiting = async_kv_waiting
+    if connector is not _UNSET:
+        stub.connector = connector
+    if remote_prefill_req_ids is not _UNSET:
+        stub._remote_prefill_req_ids = remote_prefill_req_ids
     return InstrumentedScheduler._compute_queued(stub)
 
 
@@ -683,6 +707,187 @@ def test_kv_holding_waiting_for_remote_kvs_counts_as_queued_decode():
     # Classified as decode with KV = num_computed_tokens.
     assert q.num_decode_requests == 2
     assert q.sum_decode_kv_tokens == 1500
+
+
+def test_waiting_remote_prefill_before_kv_load_counts_as_queued_decode():
+    """Disagg decode-engine: remote-prefilled requests in WAITING before KV
+    load starts (num_computed_tokens == 0) count as queued decode using
+    num_tokens across both self.waiting and self.async_kv_waiting.
+    """
+    remote = {"do_remote_prefill": True}
+    connector = SimpleNamespace(
+        may_load_async=lambda req: bool(
+            req.kv_transfer_params and req.kv_transfer_params.get("do_remote_prefill")
+        )
+    )
+    q = _run_compute_queued(
+        waiting=[
+            _make_request(
+                RequestStatus.WAITING,
+                num_tokens=2000,
+                kv_transfer_params=remote,
+            )
+            for _ in range(3)
+        ],
+        kv_holding_waiting=[],
+        async_kv_waiting=[
+            _make_request(
+                RequestStatus.WAITING,
+                num_tokens=1500,
+                kv_transfer_params=remote,
+            ),
+        ],
+        connector=connector,
+    )
+    assert q.num_prefill_requests == 0
+    assert q.sum_prefill_tokens == 0
+    assert q.num_decode_requests == 4
+    assert q.sum_decode_kv_tokens == 3 * 2000 + 1500
+
+
+def test_kv_holding_waiting_promoted_after_remote_kv_received_counts_as_decode(
+    monkeypatch,
+):
+    """Disagg decode-engine: once remote KV finishes loading, vLLM promotes
+    the request back to WAITING inside kv_holding_waiting with
+    num_computed_tokens = prompt_len - 1 until a running slot opens.
+
+    In vLLM 0.35+, NIXL clears ``do_remote_prefill`` to False during
+    ``update_state_after_alloc`` so ``connector.may_load_async`` returns False;
+    held-KV decode classification must survive via tracked arrival identity
+    while async prefix-cache loads (non-remote-prefill) and failed remote loads
+    that retain a positive local prefix stay in prefill.
+    """
+    connector = SimpleNamespace(
+        may_load_async=lambda req: bool(
+            req.kv_transfer_params and req.kv_transfer_params.get("do_remote_prefill")
+        )
+    )
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub.waiting = []
+    stub.kv_holding_waiting = []
+    stub.connector = connector
+    stub._remote_prefill_req_ids = set()
+    stub._prompt_len_per_req = {}
+    stub.failed_recving_kv_req_ids = set()
+
+    remote_req = _make_request(
+        RequestStatus.WAITING,
+        num_tokens=2000,
+        num_computed_tokens=0,
+        kv_transfer_params={"do_remote_prefill": True},
+        request_id="remote-ok",
+    )
+    assert InstrumentedScheduler._is_remote_prefill_request(stub, remote_req)
+    stub._remote_prefill_req_ids.add(remote_req.request_id)
+    remote_req.kv_transfer_params["do_remote_prefill"] = False
+    remote_req.num_computed_tokens = 1999
+
+    # Async prefix-cache load (e.g. MooncakeStoreConnector) traverses
+    # WAITING_FOR_REMOTE_KVS without do_remote_prefill and must not be
+    # recorded as a remote-prefilled decode.
+    cache_load_req = _make_request(
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        num_tokens=1000,
+        num_computed_tokens=512,
+        kv_transfer_params=None,
+        request_id="async-cache-hit",
+    )
+    stub.kv_holding_waiting = [cache_load_req]
+    InstrumentedScheduler._compute_queued(stub)
+    assert "async-cache-hit" not in stub._remote_prefill_req_ids
+    cache_load_req.status = RequestStatus.WAITING
+
+    # Failed remote KV load retaining a positive local prefix must drop its
+    # tracked identity in _update_waiting_for_remote_kv before promotion.
+    failed_prefix_req = _make_request(
+        RequestStatus.WAITING,
+        num_tokens=1200,
+        num_computed_tokens=512,
+        kv_transfer_params={"do_remote_prefill": False},
+        request_id="remote-failed-prefix",
+    )
+    stub._remote_prefill_req_ids.add(failed_prefix_req.request_id)
+    stub.failed_recving_kv_req_ids.add(failed_prefix_req.request_id)
+
+    def _parent_update_waiting(self, request):
+        self.failed_recving_kv_req_ids.discard(request.request_id)
+
+    monkeypatch.setattr(
+        instrumented_scheduler_module.AsyncScheduler,
+        "_update_waiting_for_remote_kv",
+        _parent_update_waiting,
+    )
+    InstrumentedScheduler._update_waiting_for_remote_kv(stub, failed_prefix_req)
+    assert "remote-failed-prefix" not in stub._remote_prefill_req_ids
+
+    stub.waiting = []
+    stub.kv_holding_waiting = [remote_req, cache_load_req, failed_prefix_req]
+    q = InstrumentedScheduler._compute_queued(stub)
+    assert q.num_decode_requests == 1
+    assert q.sum_decode_kv_tokens == 1999
+    assert q.num_prefill_requests == 2
+    assert q.sum_prefill_tokens == 2200
+
+    InstrumentedScheduler._cleanup_finished(
+        stub, SimpleNamespace(finished_req_ids=["remote-ok"])
+    )
+    assert "remote-ok" not in stub._remote_prefill_req_ids
+
+
+def test_waiting_remote_prefill_respects_connector_and_prefill_engine_flags():
+    """Connector absence or may_load_async=False keeps WAITING requests in
+    prefill, including prefill-side requests with do_remote_decode=True.
+    """
+    prefill_connector = SimpleNamespace(
+        may_load_async=lambda req: bool(
+            req.kv_transfer_params and req.kv_transfer_params.get("do_remote_prefill")
+        )
+    )
+    q_prefill = _run_compute_queued(
+        waiting=[
+            _make_request(
+                RequestStatus.WAITING,
+                num_tokens=1024,
+                kv_transfer_params={
+                    "do_remote_decode": True,
+                    "do_remote_prefill": False,
+                },
+            ),
+        ],
+        kv_holding_waiting=[],
+        connector=prefill_connector,
+    )
+    assert q_prefill.num_prefill_requests == 1
+    assert q_prefill.sum_prefill_tokens == 1024
+    assert q_prefill.num_decode_requests == 0
+
+    q_no_conn = _run_compute_queued(
+        waiting=[
+            _make_request(
+                RequestStatus.WAITING,
+                num_tokens=512,
+                kv_transfer_params={"do_remote_prefill": True},
+            ),
+        ],
+        kv_holding_waiting=[],
+        connector=None,
+    )
+    assert q_no_conn.num_prefill_requests == 1
+    assert q_no_conn.sum_prefill_tokens == 512
+    assert q_no_conn.num_decode_requests == 0
+
+    custom_connector = SimpleNamespace(may_load_async=lambda _req: True)
+    q_custom = _run_compute_queued(
+        waiting=[
+            _make_request(RequestStatus.WAITING, num_tokens=768),
+        ],
+        kv_holding_waiting=[],
+        connector=custom_connector,
+    )
+    assert q_custom.num_prefill_requests == 0
+    assert q_custom.num_decode_requests == 1
+    assert q_custom.sum_decode_kv_tokens == 768
 
 
 def test_kv_holding_waiting_for_structured_output_counts_as_queued_prefill():
@@ -1859,6 +2064,7 @@ def heartbeat_scheduler(monkeypatch):
     stub._schedule_times = deque()
     stub._last_update_time = 0.0
     stub._inflight_outputs = {}
+    stub._remote_prefill_req_ids = set()
     stub._heartbeat_queued = instrumented_scheduler_module.QueuedRequestMetrics()
     stub._heartbeat_snapshot_time = float("-inf")
     stub._cleanup_finished = MagicMock()
