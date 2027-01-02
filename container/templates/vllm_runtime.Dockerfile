@@ -556,6 +556,19 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
     rm -rf /opt/uv/cache
 {% endif %}
 
+{% if device == "xpu" %}
+# XPU: install requirements.vllm.txt's lmcache pin. The base ships 0.5.7.post1;
+# vLLM 0.35's LMCacheMPConnector needs >=0.5.8. The base already has its deps.
+RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/requirements.vllm.txt \
+    --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
+    export UV_CACHE_DIR=/root/.cache/uv && \
+    grep -E '^lmcache==' /tmp/requirements.vllm.txt > /tmp/requirements.lmcache.txt && \
+    uv pip install {{ pip_target }} --no-deps --requirement /tmp/requirements.lmcache.txt && \
+    /opt/venv/bin/python -c "import importlib.metadata as m, sys; want=open('/tmp/requirements.lmcache.txt').read().split('==', 1)[1].split()[0]; got=m.version('lmcache'); print(f'lmcache {got} (pin {want})'); sys.exit(0 if got == want else 1)" && \
+    rm -f /tmp/requirements.lmcache.txt && \
+    rm -rf /opt/uv/cache
+{% endif %}
+
 # Remove the vLLM source tree shipped in the base image to avoid pytest
 # collection conflicts (duplicate conftest plugin registration) and stale
 # tool scripts referencing files not present in Dynamo's build context.

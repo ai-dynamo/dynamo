@@ -30,7 +30,7 @@ from tests.utils.payloads import (
     ImageTokenMetricsPayload,
     KvEventMetricsPayload,
     KvRoutingPayload,
-    LMCacheMetricsPayload,
+    LMCacheMPServerMetricsPayload,
     LoraTestChatPayload,
     MetricsPayload,
     PoolingPayload,
@@ -372,7 +372,7 @@ def metric_payload_default(
         min_num_requests: Minimum number of requests expected in metrics
         repeat_count: Number of times to repeat the request
         expected_log: Expected log messages
-        backend: Backend type ('vllm', 'sglang', 'trtllm', 'lmcache')
+        backend: Backend type ('vllm', 'sglang', 'trtllm')
         port: Port to use for metrics endpoint
         check_lifecycle_gauges: Assert the unified-only lifecycle gauges
             (``cleanup_time_seconds``, ``drain_time_seconds``,
@@ -399,11 +399,36 @@ def metric_payload_default(
         return SGLangMetricsPayload(**common_args)
     elif backend == "trtllm":
         return TRTLLMMetricsPayload(**common_args)
-    elif backend == "lmcache":
-        return LMCacheMetricsPayload(**common_args)
     else:
         # Default to base MetricsPayload for unknown backends
         return MetricsPayload(**common_args)
+
+
+# Three copies of LONG_PROMPT_FOR_CACHING (~196 tokens each): more than two
+# whole 256-token LMCache chunks (LMCache's default chunk_size).
+LMCACHE_CHUNKS_PROMPT = " ".join([LONG_PROMPT_FOR_CACHING] * 3)
+
+
+def lmcache_mp_chunks_chat_payload(repeat_count: int = 2) -> ChatPayload:
+    """Send LMCACHE_CHUNKS_PROMPT so the lmcache server has whole chunks to store."""
+    return chat_payload(
+        LMCACHE_CHUNKS_PROMPT,
+        repeat_count=repeat_count,
+        max_tokens=64,
+        temperature=0.0,
+        extra_body={"chat_template_args": {"enable_thinking": False}},
+        expected_response=["Aeloria", "Eldoria", "explorer", "character", "city"],
+    )
+
+
+def lmcache_mp_server_metrics_payload() -> LMCacheMPServerMetricsPayload:
+    """Check the lmcache server's own counters (port from LMCACHE_HTTP_PORT)."""
+    return LMCacheMPServerMetricsPayload(
+        body={},
+        repeat_count=1,
+        expected_log=[],
+        expected_response=[],
+    )
 
 
 def image_token_metrics_payload(
