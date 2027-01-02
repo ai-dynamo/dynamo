@@ -79,6 +79,7 @@ gpuDiscovery:
   # -- DEVELOPMENT AND TESTING ONLY: Enable GPU discovery in namespace-restricted mode.
   enabled: true
 controllerManager:
+  nodeSelector: {}
   tolerations: []
   affinity: {}
   # Soft spread of controller-manager replicas across nodes (ScheduleAnyway
