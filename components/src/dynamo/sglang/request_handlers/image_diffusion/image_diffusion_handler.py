@@ -256,10 +256,9 @@ class ImageDiffusionWorkerHandler(BaseGenerativeHandler):
         # DiffGenerator.generate() returns GenerationResult | list[GenerationResult] | None
         if result is None:
             raise RuntimeError("No result from generator")
-        if isinstance(result, list):
-            result = result[0]
-
-        images = result.frames if result.frames else []
+        # A layered model returns one result per layer, in order.
+        results = result if isinstance(result, list) else [result]
+        images = [frame for item in results for frame in item.frames or []]
 
         # Convert images to bytes (handle PIL Images, numpy arrays, or bytes)
         image_bytes_list = []
