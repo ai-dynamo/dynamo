@@ -86,19 +86,21 @@ Notes:
 - The variable is read by the worker process at metrics-setup time, not by the frontend. On Kubernetes, set it in the worker container's environment:
 
 ```yaml
-apiVersion: nvidia.com/v1alpha1
+apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
   name: vllm-custom-metrics
 spec:
-  services:
-    Worker:
-      componentType: worker
-      extraPodSpec:
-        mainContainer:
-          env:
-            - name: DYN_EXTRA_METRIC_PREFIXES
-              value: "myconnector_"
+  components:
+    - name: Worker
+      type: worker
+      podTemplate:
+        spec:
+          containers:
+            - name: main
+              env:
+                - name: DYN_EXTRA_METRIC_PREFIXES
+                  value: "myconnector_"
 ```
 
 - On vLLM this only takes effect when `disable_log_stats` is false (the default); otherwise the engine-metrics path is not registered at all.
