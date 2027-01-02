@@ -2282,6 +2282,7 @@ mod tests {
             kv_event_publishing_enabled: HashMap::new(),
             kv_event_source_mode: HashMap::new(),
             recovery_expected: HashMap::new(),
+            recurrent_workers: Default::default(),
         };
 
         let mut config = CkfConfig::new(32);

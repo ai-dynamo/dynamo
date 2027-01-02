@@ -115,20 +115,13 @@ async fn apply_dump_inner(
     listeners: Option<&WorkerRegistry>,
     #[cfg(test)] before_claim: impl FnOnce(),
 ) -> Result<()> {
-    if listeners.is_some() {
-        for entry in dump.values() {
-            let mut seen = std::collections::HashSet::new();
-            for snapshot in &entry.normalization_state {
-                snapshot.validate(entry.block_size)?;
-                if !seen.insert((snapshot.worker_id, snapshot.dp_rank)) {
-                    anyhow::bail!("peer returned duplicate listener snapshots");
-                }
-            }
-        }
-    }
     let registration = registry.lock_lifecycle().await;
+    // A removal may still be draining queued events after it releases lifecycle.
+    if listeners.is_some_and(WorkerRegistry::has_worker_operations) {
+        anyhow::bail!("KV peer recovery cannot overlap worker registration or removal");
+    }
     // Parse every partition before creating indexers or importing any peer state.
-    let dump = dump
+    let mut dump = dump
         .into_iter()
         .map(|(map_key, entry)| {
             let (model_name, routing_group) = map_key
@@ -138,6 +131,35 @@ async fn apply_dump_inner(
             Ok((key, entry))
         })
         .collect::<Result<Vec<_>>>()?;
+
+    for (key, entry) in &mut dump {
+        // Use the current indexer's retirement state before inspecting the surviving rows.
+        if let Some(indexer) = registry.indexer(key) {
+            let retired = indexer.retired_recurrent_ranks().await?;
+            if !retired.is_empty() {
+                entry.events.retain(|event| {
+                    !event
+                        .residency_owner()
+                        .ok()
+                        .and_then(ResidencyOwner::as_worker)
+                        .is_some_and(|worker| retired.contains(&worker))
+                });
+                entry.normalization_state.retain(|snapshot| {
+                    !retired.contains(&WorkerWithDpRank::new(snapshot.worker_id, snapshot.dp_rank))
+                });
+            }
+        }
+        if listeners.is_some() {
+            let mut seen = HashSet::new();
+            for snapshot in &entry.normalization_state {
+                snapshot.validate(entry.block_size)?;
+                if !seen.insert((snapshot.worker_id, snapshot.dp_rank)) {
+                    anyhow::bail!("peer returned duplicate listener snapshots");
+                }
+            }
+        }
+    }
+
     if let Some(listeners) = listeners {
         let translated: HashSet<_> = dump
             .iter()
@@ -150,7 +172,7 @@ async fn apply_dump_inner(
             })
             .map(|(key, _)| key)
             .collect();
-        listeners.ensure_recovery_can_start(|key| translated.contains(key))?;
+        listeners.validate_recovery_block_ids(|key| translated.contains(key))?;
     }
     #[cfg(test)]
     before_claim();
@@ -337,6 +359,73 @@ mod tests {
         let recovered_events = recovered.dump_events().await.unwrap();
         assert_eq!(recovered_events.len(), event_count);
         assert_eq!(checkpoints(&recovered_events), peer_checkpoints);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_peer_dump_cannot_replay_a_retired_rank(
+        #[values(1, 2)] threads: usize,
+        #[values(false, true)] retired_translated: bool,
+    ) {
+        use dynamo_kv_hashing::LocalBlockHash;
+
+        let listeners = WorkerRegistry::new(threads);
+        let register = |worker_id| {
+            listeners.register_test_source(
+                "inproc://retired-peer-dump",
+                TestSource::new(worker_id, false),
+            )
+        };
+        register(1).await.unwrap();
+        register(2).await.unwrap();
+        listeners.signal_ready();
+        let key = RoutingPartitionId::new("model", "default");
+        let indexer = listeners.index().indexer(&key).unwrap();
+        let checkpoint = store_event(1, 0, 2, &[], &[11], StorageTier::Device).with_kv_cache_group(
+            KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            },
+        );
+        indexer.try_apply_event(checkpoint.clone()).await.unwrap();
+        listeners.deregister(1, "model", "default").await.unwrap();
+
+        let events = vec![
+            store_event(1, 0, 1, &[], &[11, 12, 13], StorageTier::Device),
+            store_event(2, 0, 1, &[], &[11, 12, 13], StorageTier::Device),
+            checkpoint,
+        ];
+        let mut dump = dump_of(&["model:default"], 4, events);
+        if retired_translated {
+            let entry = dump.get_mut("model:default").unwrap();
+            entry.events[0].block_id_mapping = Some(Default::default());
+            #[cfg(feature = "http")]
+            {
+                let peer = WorkerRegistry::new(1);
+                peer.register_test_source("inproc://retired-peer-dump", TestSource::new(1, true))
+                    .await
+                    .unwrap();
+                let mut captured: HashMap<String, DumpEntry> =
+                    serde_json::from_value(peer.dump_with_normalization().await.unwrap()).unwrap();
+                entry.normalization_state = captured
+                    .remove("model:default")
+                    .unwrap()
+                    .normalization_state;
+                assert_eq!(entry.normalization_state.len(), 1);
+                peer.deregister(1, "model", "default").await.unwrap();
+            }
+        }
+        apply_dump(dump, listeners.index(), Some(&listeners))
+            .await
+            .unwrap();
+        assert!(!indexer.has_routing_block_ids());
+        register(1).await.unwrap();
+
+        let hashes = vec![LocalBlockHash(11), LocalBlockHash(12), LocalBlockHash(13)];
+        let scores = indexer.find_matches(hashes).await.unwrap().scores;
+        assert_eq!(scores.get(&WorkerWithDpRank::new(2, 0)), Some(&3));
+        assert!(!scores.contains_key(&WorkerWithDpRank::new(1, 0)));
+        listeners.deregister(1, "model", "default").await.unwrap();
+        listeners.deregister(2, "model", "default").await.unwrap();
     }
 
     #[rstest::rstest]

@@ -1810,17 +1810,16 @@ impl KvCacheGroupResidency {
 
     /// Tagged events are consumed even if unsupported; never send them to attention.
     pub(crate) fn apply(&self, event: &RouterEvent) -> bool {
-        self.apply_registering(event, |_| {})
+        self.apply_registering(event, |_| Some(Vec::new()))
     }
 
     /// [`Self::apply`] for a caller that holds events it has not applied
-    /// yet. If `event` registers its owner, `queued` adds the owners that
-    /// those events register, and one snapshot lists them all. `queued` may
-    /// add an owner more than once, and owners that are listed.
+    /// yet. Before registering an owner, ask for the other owners to list in
+    /// the same snapshot. A caller can return `None` to reject the registration.
     pub(crate) fn apply_registering(
         &self,
         event: &RouterEvent,
-        queued: impl FnOnce(&mut Vec<ResidencyOwner>),
+        queued: impl FnOnce(ResidencyOwner) -> Option<Vec<ResidencyOwner>>,
     ) -> bool {
         if event.kv_cache_group.is_none() {
             return false;
@@ -1833,19 +1832,22 @@ impl KvCacheGroupResidency {
             KvCacheEventData::Stored(data) => {
                 // Registers the owner as hybrid even when the event carries no
                 // checkpoint, which is how a publisher announces itself.
-                let state = self.owner(owner).unwrap_or_else(|| {
+                let state = if let Some(state) = self.owner(owner) {
+                    state
+                } else {
                     // The event's owner goes last. A backlog's events come
                     // mostly from listed owners, and `declare_layouts`
                     // passes the listed owners in front of the first
                     // unlisted one without the registry lock.
-                    let mut owners = Vec::new();
-                    queued(&mut owners);
+                    let Some(mut owners) = queued(owner) else {
+                        return true;
+                    };
                     if !owners.is_empty() {
                         owners.push(owner);
                         self.declare_layouts(&owners);
                     }
                     self.get_or_create(owner)
-                });
+                };
                 let mut state = state.write();
                 if state.shared.is_retired.load(Ordering::Relaxed) {
                     return true;
@@ -1938,11 +1940,22 @@ impl KvCacheGroupResidency {
     }
 
     pub(crate) fn remove_worker(&self, worker_id: WorkerId) {
+        self.remove_worker_with(worker_id, |_| {});
+    }
+
+    pub(crate) fn remove_worker_with(
+        &self,
+        worker_id: WorkerId,
+        mut retired_rank: impl FnMut(WorkerWithDpRank),
+    ) {
         let retired = self.retire_registered(|worker| worker.worker_id == worker_id);
         // Most removals name a worker this table never registered: a dense
         // fleet registers none. Nothing to lock or publish then.
         if !retired.is_empty() {
             self.unlist(&retired);
+            for worker in retired.iter().filter_map(|(owner, _)| owner.as_worker()) {
+                retired_rank(worker);
+            }
         }
     }
 
