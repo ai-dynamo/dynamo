@@ -123,8 +123,10 @@ Requests with recognized session identity also include captured raw headers in `
 ### `request_payload`
 
 Contains the OpenAI `/v1/chat/completions` client request and, when available, its response. Dynamo
-emits one row per eligible request. Canceled or failed requests omit `payload.response`. Oversized
-OTLP bodies use `payload_complete=false` and `payload_drop_reason`.
+emits one row per eligible request. Canceled or failed requests omit `payload.response`. A chat request
+that the backend rejects before a stream starts has `payload_complete=false` and
+`payload_drop_reason="error_before_stream"`. Oversized OTLP bodies also use `payload_complete=false`
+and `payload_drop_reason`.
 
 Set `DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO` to keep payload rows for only a fraction of requests.
 The ratio applies whenever `request_payload` capture is enabled, including through the legacy
