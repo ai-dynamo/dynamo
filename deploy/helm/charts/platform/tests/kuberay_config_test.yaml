@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: optional KubeRay dependency values
+templates:
+  - templates/validate-values.yaml
+tests:
+  - it: leaves KubeRay disabled by default
+    asserts:
+      - notFailedTemplate: {}
+  - it: accepts explicit boolean KubeRay switches
+    set: {global.kuberay.install: false, global.kuberay.enabled: false}
+    asserts:
+      - notFailedTemplate: {}
+  - it: rejects a string enabled flag
+    set: {global.kuberay.enabled: "false"}
+    asserts:
+      - failedTemplate:
+          errorPattern: global.kuberay.enabled must be true or false
+  - it: rejects a string install flag
+    set: {global.kuberay.install: "false"}
+    asserts:
+      - failedTemplate:
+          errorPattern: global.kuberay.install must be true or false

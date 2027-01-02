@@ -38,6 +38,13 @@ upgradePreflight:
     # runAsUser: 65532, and seccompProfile.type: RuntimeDefault.
     podSecurityContext: null
   checks:
+    kuberayCompatibility:
+      # -- Sparse overrides of upgradePreflight.job for the external KubeRay compatibility check.
+      job: {}
+      # -- External KubeRay namespace. Empty discovers across all namespaces.
+      namespace: ""
+      # -- External KubeRay Deployment name. Requires namespace; empty discovers by container name.
+      deploymentName: ""
     # Reject Helm transitions that skip one or more Dynamo minor releases.
     upgradePath:
       # Per-check overrides of upgradePreflight.job.

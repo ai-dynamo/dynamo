@@ -18,7 +18,7 @@ metadata:
 {{- $config := deepCopy $operator.upgradePreflight.job -}}
 {{- $overrides := .check.job | default dict -}}
 {{- range $field, $value := $overrides -}}
-{{- if not (hasKey $config $field) -}}
+{{- if not (has $field (list "image" "imagePullSecrets" "activeDeadlineSeconds" "affinity" "podSecurityContext")) -}}
 {{- fail (printf "upgradePreflight check %s has unsupported job override %s" $.checkID $field) -}}
 {{- end -}}
 {{- $_ := set $config $field $value -}}

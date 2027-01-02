@@ -1,0 +1,1325 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Float scalars keep numeric lookup fixtures compatible with the fake client's JSON deep copy.
+suite: KubeRay upgrade history protection
+templates:
+- templates/validate-values.yaml
+- templates/upgrade-preflight/kuberay-compatibility.yaml
+release:
+  name: proto
+  namespace: test-system
+kubernetesProvider:
+  scheme:
+    apps/v1/Deployment:
+      gvr:
+        group: apps
+        version: v1
+        resource: deployments
+      namespaced: true
+    apiextensions.k8s.io/v1/CustomResourceDefinition:
+      gvr:
+        group: apiextensions.k8s.io
+        version: v1
+        resource: customresourcedefinitions
+      namespaced: false
+tests:
+- it: rejects a live empty namespace with missing RayCluster CRD
+  template: templates/validate-values.yaml
+  set:
+    global.kuberay.install: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: seed
+        namespace: fixture-seed
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: fixture-seed
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+  asserts:
+  - failedTemplate:
+      errorPattern: rayclusters.ray.io is not installed
+- it: rejects a missing RayJob CRD
+  template: templates/validate-values.yaml
+  set:
+    global.kuberay.install: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: seed
+        namespace: fixture-seed
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: fixture-seed
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - failedTemplate:
+      errorPattern: rayjobs.ray.io is not installed
+- it: rejects a CRD that does not serve v1
+  template: templates/validate-values.yaml
+  set:
+    global.kuberay.install: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: seed
+        namespace: fixture-seed
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: fixture-seed
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: false
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: false
+  asserts:
+  - failedTemplate:
+      errorPattern: does not serve ray.io/v1
+- it: accepts bundled upgrade with both v1 APIs
+  template: templates/validate-values.yaml
+  set:
+    global.kuberay.install: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: seed
+        namespace: fixture-seed
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: fixture-seed
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: does not bypass bundled prerequisites with the external Job switch
+  template: templates/validate-values.yaml
+  set:
+    global.kuberay.install: true
+    dynamo-operator.upgradePreflight.checks.kuberayCompatibility.enabled: false
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: seed
+        namespace: fixture-seed
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: fixture-seed
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+  asserts:
+  - failedTemplate:
+      errorPattern: rayclusters.ray.io is not installed
+- it: preserves fresh bundled installation
+  template: templates/validate-values.yaml
+  set:
+    global.kuberay.install: true
+  release:
+    upgrade: false
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: seed
+        namespace: fixture-seed
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: fixture-seed
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: preserves offline bundled upgrade rendering
+  template: templates/validate-values.yaml
+  set:
+    global.kuberay.install: true
+  release:
+    upgrade: true
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: does not require KubeRay when unused
+  template: templates/validate-values.yaml
+  set: {}
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: seed
+        namespace: fixture-seed
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: fixture-seed
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: rejects migration without an external controller
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: proto
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - failedTemplate:
+      errorPattern: outside this Helm release
+- it: rejects selecting this release's own controller
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+    dynamo-operator.upgradePreflight.checks.kuberayCompatibility.namespace: test-system
+    dynamo-operator.upgradePreflight.checks.kuberayCompatibility.deploymentName: bundled
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: proto
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - failedTemplate:
+      errorPattern: outside this Helm release
+- it: rejects an incompatible external version during migration
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: proto
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: external
+        namespace: external-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: external-system
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.6.0
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - failedTemplate:
+      errorPattern: is incompatible
+- it: rejects an unavailable external controller
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: proto
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: external
+        namespace: external-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: external-system
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 0.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - failedTemplate:
+      errorPattern: rollout is incomplete
+- it: rejects a rollout whose observed generation is stale
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: proto
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: external
+        namespace: external-system
+        generation: 2.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: external-system
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - failedTemplate:
+      errorPattern: rollout is incomplete
+- it: rejects migration with an unserved API
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: proto
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: external
+        namespace: external-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: external-system
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: false
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: false
+  asserts:
+  - failedTemplate:
+      errorPattern: does not serve ray.io/v1
+- it: rejects ambiguous external controllers
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: proto
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: external
+        namespace: external-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: external-system
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: second
+        namespace: external-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: external-system
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - failedTemplate:
+      errorPattern: Found 2 KubeRay controllers
+- it: validates migration before skipping its duplicate hook
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: proto
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: external
+        namespace: external-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: external-system
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: orders release versions numerically during migration
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: proto
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: external
+        namespace: external-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: external-system
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.10.0
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: accepts a release tag plus digest during migration
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: proto
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: external
+        namespace: external-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: external-system
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1@sha256:abc
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: rejects a digest-only external reference during migration
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: proto
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: external
+        namespace: external-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: external-system
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator@sha256:abc
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - failedTemplate:
+      errorPattern: Unverifiable KubeRay version
+- it: does not mistake labels for Helm release ownership
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: external
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - hasDocuments:
+      count: 4
+- it: rejects incomplete ownership before recording a migration
+  template: templates/validate-values.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: external
+        namespace: external-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: external-system
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - failedTemplate:
+      errorPattern: ownership annotations are incomplete
+- it: keeps the hook for ordinary external upgrades
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: external
+        namespace: external-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: external-ray
+          meta.helm.sh/release-namespace: external-system
+        labels:
+          app.kubernetes.io/instance: external-ray
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - hasDocuments:
+      count: 4
+- it: keeps the hook for offline external rendering
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+  release:
+    upgrade: true
+  asserts:
+  - hasDocuments:
+      count: 4
+- it: does not allow an unknown enabled key to bypass migration validation
+  template: templates/upgrade-preflight/kuberay-compatibility.yaml
+  set:
+    global.kuberay.enabled: true
+    dynamo-operator.upgradePreflight.checks.kuberayCompatibility.enabled: false
+  release:
+    upgrade: true
+  kubernetesProvider:
+    objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bundled
+        namespace: test-system
+        generation: 1.0
+        annotations:
+          meta.helm.sh/release-name: proto
+          meta.helm.sh/release-namespace: test-system
+        labels:
+          app.kubernetes.io/instance: proto
+      spec:
+        replicas: 1.0
+        template:
+          spec:
+            containers:
+            - name: kuberay-operator
+              image: quay.io/kuberay/operator:v1.7.1
+      status:
+        observedGeneration: 1.0
+        replicas: 1.0
+        updatedReplicas: 1.0
+        availableReplicas: 1.0
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayclusters.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+    - apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: rayjobs.ray.io
+      spec:
+        versions:
+        - name: v1
+          served: true
+  asserts:
+  - failedTemplate:
+      errorPattern: Found no KubeRay controller outside this Helm release

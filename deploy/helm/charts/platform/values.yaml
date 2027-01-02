@@ -59,6 +59,18 @@ global:
     # create PodCliqueSets for multinode deployments.
     enabled: false
 
+  kuberay:
+    # -- Whether this chart should install the bundled KubeRay operator subchart (kuberay-operator) and its CRDs.
+    # When true, deploys the KubeRay operator cluster-wide.
+    # Leave false when KubeRay already runs in the cluster; set enabled instead.
+    # Helm creates the bundled CRDs only on first install and never upgrades them.
+    # Live bundled upgrades require both Ray CRDs to serve v1 before Helm records a new revision.
+    # NOTE: For production environments, it is recommended to install KubeRay separately.
+    install: false
+    # -- Validate an external KubeRay installation before installing or upgrading Dynamo.
+    # Does not add an RL controller; native RayJob recipes work independently of this switch.
+    enabled: false
+
   snapshot:
     # -- Whether this chart should install the bundled Snapshot subchart
     # (github.com/ai-dynamo/snapshot): its operator, node agent, and CRDs.
@@ -116,6 +128,13 @@ dynamo-operator:
       podSecurityContext: null
 
     checks:
+      kuberayCompatibility:
+        # -- Sparse overrides of upgradePreflight.job for the external KubeRay compatibility check.
+        job: {}
+        # -- External KubeRay namespace. Empty discovers across all namespaces.
+        namespace: ""
+        # -- External KubeRay Deployment name. Requires namespace; empty discovers by container name.
+        deploymentName: ""
       # Reject Helm transitions that skip one or more Dynamo minor releases.
       upgradePath:
         # -- Per-check overrides of upgradePreflight.job. Unspecified fields inherit the shared
@@ -346,6 +365,19 @@ dynamo-operator:
   checkpoint:
     # -- Whether to enable checkpoint/restore functionality
     enabled: false
+
+# KubeRay operator - RayJob and RayCluster controller for Ray-based RL trainers
+# Installation is controlled by global.kuberay.install above.
+# External compatibility validation is controlled by global.kuberay.enabled above.
+kuberay-operator:
+  # -- Node tolerations for the KubeRay operator pod
+  tolerations: []
+  # -- Affinity for the KubeRay operator pod
+  affinity: {}
+  # To place Ray pods in KAI Scheduler queues, enable KubeRay's KAI integration. KubeRay then
+  # rejects RayJobs that use K8sJobMode submission; use HTTPMode or SidecarMode.
+  # batchScheduler:
+  #   name: kai-scheduler
 
 # Grove component - distributed inference orchestration
 # Installation is controlled by global.grove.install above.

@@ -518,3 +518,23 @@ kubectl delete crd <crd-name>
 - [Deploy with DGD](../model-deployment/deploy-with-dgd.md)
 - [Kubernetes API Reference](../../reference/kubernetes-api/full-api-reference.mdx)
 - [ModelExpress Server](https://github.com/ai-dynamo/modelexpress)
+
+## KubeRay
+
+The optional KubeRay dependency runs native RayJob and RayCluster recipes. It does
+not install an RL controller. Use a separately managed KubeRay if one already
+exists, or set `global.kuberay.install=true` for a new bundled installation.
+Both KubeRay flags default to false.
+
+Before enabling the bundle on an existing Helm release, create the pinned CRDs:
+
+```bash
+kubectl create -k "github.com/ray-project/kuberay/ray-operator/config/crd?ref=v1.7.1"
+```
+
+Helm does not upgrade CRDs. Live bundled upgrades reject missing Ray APIs before recording
+a new revision. Set `global.kuberay.enabled=true` to validate external KubeRay;
+its compatibility check uses `dynamo-operator.upgradePreflight.job` defaults and
+`dynamo-operator.upgradePreflight.checks.kuberayCompatibility` selectors/overrides.
+See the [platform chart migration and compatibility requirements](https://github.com/ai-dynamo/dynamo/tree/main/deploy/helm/charts/platform#kuberay-configuration)
+for supported images, upgrade flags, migration, rollback and cleanup details.
