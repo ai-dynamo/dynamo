@@ -428,7 +428,7 @@ The embedding cache metrics require `--multimodal-embedding-cache-capacity-gb` g
 
 ### TensorRT-LLM Metrics Computed by Dynamo
 
-TensorRT-LLM workers started with `--publish-metrics` add these to the engine's own `trtllm_*` metrics; the `trtllm_kv_transfer_*` metrics also need `--publish-per-request-metrics`. They carry `model_name`, `disaggregation_mode`, and `engine_type`, plus the labels Dynamo adds to [engine metrics](#engine-metrics).
+TensorRT-LLM workers started with `--publish-metrics` add these to the engine's own `trtllm_*` metrics. They carry `model_name`, `disaggregation_mode`, and `engine_type`, plus the labels Dynamo adds to [engine metrics](#engine-metrics). Each one is exported at zero from worker startup and stays at zero until it has something to record. The `trtllm_kv_transfer_*` metrics record values only when TensorRT-LLM collects per-request metrics, which `--publish-per-request-metrics` turns on. The `trtllm_kv_event_*` metrics record values only when KV events are polled: with `--publish-kv-events`, unless the engine streams them through `kv_events_config`.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
@@ -440,8 +440,8 @@ TensorRT-LLM workers started with `--publish-metrics` add these to the engine's 
 | `trtllm_kv_transfer_bytes` | histogram | — | KV cache transfer size per request, in bytes. | |
 | `trtllm_kv_transfer_speed_gb_s` | histogram | — | KV cache transfer speed per request, in GB/s. | |
 | `trtllm_kv_event_buffer_capacity` | gauge | — | Configured size of the engine's KV event buffer when KV events are polled; 0 otherwise. | |
-| `trtllm_kv_event_drain_batch_size` | histogram | — | KV events returned per non-empty polling drain. Only when KV events are polled. | |
-| `trtllm_kv_event_id_gap_events_total` | counter | — | Missing KV event IDs detected by Dynamo. Only when KV events are polled. | |
+| `trtllm_kv_event_drain_batch_size` | histogram | — | KV events returned per non-empty polling drain. Recorded only when KV events are polled. | |
+| `trtllm_kv_event_id_gap_events_total` | counter | — | Missing KV event IDs detected by Dynamo. Recorded only when KV events are polled. | |
 
 ### Engine Failover
 
