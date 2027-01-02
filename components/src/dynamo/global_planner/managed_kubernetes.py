@@ -69,8 +69,20 @@ def _text(value: object, label: str) -> str:
     return value
 
 
+def _is_accelerator_resource(name: str) -> bool:
+    # Match the operator's dra.isGPUResourceName and also reject unsupported
+    # NVIDIA and Ascend variants, including devices injected into live Pods.
+    normalized = name.lower()
+    return (
+        normalized.startswith(("nvidia.com/", "huawei.com/ascend", "gpu."))
+        or normalized == "gpu"
+        or normalized.endswith("/gpu")
+        or "/mig-" in normalized
+    )
+
+
 def _gpu_cost(spec: dict, resource: AcceleratorResource) -> int:
-    """Conservative supported shape: scalar GPUs in application containers only."""
+    """Count the selected scalar accelerator in application containers only."""
     if spec.get("resourceClaims") or spec.get("resource_claims"):
         raise ManagedCapacityError("DRA resource claims are unsupported")
     total = 0
@@ -81,10 +93,7 @@ def _gpu_cost(spec: dict, resource: AcceleratorResource) -> int:
         requests = resources.get("requests") or {}
         limits = resources.get("limits") or {}
         for name in requests.keys() | limits.keys():
-            vendor, _, _ = name.partition("/")
-            if (
-                vendor == "nvidia.com" or name.startswith("huawei.com/Ascend")
-            ) and name != resource:
+            if name != resource and _is_accelerator_resource(name):
                 raise ManagedCapacityError(
                     f"unexpected accelerator {name}, managed allocation requires {resource}"
                 )

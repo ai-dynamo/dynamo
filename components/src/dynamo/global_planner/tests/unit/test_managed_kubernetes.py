@@ -33,7 +33,7 @@ pytestmark = [
 ]
 
 
-def _pod(graph: str, index: int) -> client.V1Pod:
+def _pod(graph: str, index: int, resource: str) -> client.V1Pod:
     return client.V1Pod(
         metadata=client.V1ObjectMeta(
             name=f"{graph}-worker-generation-rs-{index}",
@@ -59,7 +59,7 @@ def _pod(graph: str, index: int) -> client.V1Pod:
                 client.V1Container(
                     name="main",
                     resources=client.V1ResourceRequirements(
-                        requests={"nvidia.com/gpu": "4"}, limits={"nvidia.com/gpu": "4"}
+                        requests={resource: "4"}, limits={resource: "4"}
                     ),
                 )
             ]
@@ -74,7 +74,7 @@ def _pod(graph: str, index: int) -> client.V1Pod:
 class FakeKubernetes(KubernetesAPI):
     """Fake only generated HTTP methods; retain production identity helpers."""
 
-    def __init__(self) -> None:
+    def __init__(self, resource: str) -> None:
         self.deployments: dict[str, dict] = {}
         self.adapters: dict[str, dict] = {}
         self.pods: dict[str, list[client.V1Pod]] = {}
@@ -106,8 +106,8 @@ class FakeKubernetes(KubernetesAPI):
                                         {
                                             "name": "main",
                                             "resources": {
-                                                "requests": {"nvidia.com/gpu": "4"},
-                                                "limits": {"nvidia.com/gpu": "4"},
+                                                "requests": {resource: "4"},
+                                                "limits": {resource: "4"},
                                             },
                                         }
                                     ]
@@ -156,7 +156,7 @@ class FakeKubernetes(KubernetesAPI):
                     "replicas": 2,
                 },
             }
-            self.pods[graph] = [_pod(graph, 0), _pod(graph, 1)]
+            self.pods[graph] = [_pod(graph, i, resource) for i in range(2)]
         self.custom_api = MagicMock()
         self.custom_api.get_namespaced_custom_object.side_effect = self._get
         self.custom_api.patch_namespaced_custom_object.side_effect = self._claim
@@ -229,8 +229,7 @@ class FakeKubernetes(KubernetesAPI):
             )
 
 
-@pytest.fixture
-def backend():
+def _backend(resource):
     policy = AllocationPolicy.model_validate(
         {
             "min_total_gpus": 4,
@@ -250,13 +249,29 @@ def backend():
             ],
         }
     )
-    api = FakeKubernetes()
-    return ManagedKubernetesCapacity(policy, "prod", kube_api=api), api
+    api = FakeKubernetes(resource)
+    return (
+        ManagedKubernetesCapacity(
+            policy, "prod", kube_api=api, accelerator_resource=resource
+        ),
+        api,
+    )
+
+
+@pytest.fixture
+def backend():
+    return _backend("nvidia.com/gpu")
+
+
+@pytest.fixture
+def ascend_backend():
+    return _backend("huawei.com/Ascend910")
 
 
 @pytest.mark.asyncio
-async def test_release_is_not_inferred_from_a_lower_target_or_ready_count(backend):
-    capacity, api = backend
+@pytest.mark.parametrize("resource", ["nvidia.com/gpu", "huawei.com/Ascend910"])
+async def test_release_is_not_inferred_from_a_lower_target_or_ready_count(resource):
+    capacity, api = _backend(resource)
     await capacity.acquire("writer")
     initial = await capacity.observe()
     assert {key: value.observed_replicas * 4 for key, value in initial.items()} == {
@@ -282,6 +297,14 @@ async def test_release_is_not_inferred_from_a_lower_target_or_ready_count(backen
         snapshot.terminating_replicas,
     ) == (2, 1, 1)
     assert not snapshot.settled
+    with pytest.raises(ManagedCapacityError, match="unsettled"):
+        await capacity.scale(
+            "interactive",
+            3,
+            expected_identity=initial["interactive"].identity,
+            expected_target=2,
+        )
+    assert api.custom_api.patch_namespaced_custom_object_scale.call_count == 1
 
     api.pods["batch"].pop()
     snapshot = (await capacity.observe())["batch"]
@@ -293,7 +316,7 @@ async def test_release_is_not_inferred_from_a_lower_target_or_ready_count(backen
         expected_target=2,
     )
     api.reconcile("interactive", 3)
-    api.pods["interactive"].append(_pod("interactive", 2))
+    api.pods["interactive"].append(_pod("interactive", 2, resource))
     final = await capacity.observe()
     assert all(item.settled for item in final.values())
     assert {key: value.observed_replicas * 4 for key, value in final.items()} == {
@@ -654,45 +677,72 @@ async def test_growth_rechecks_fresh_settlement_and_headroom(backend, changed):
     api.custom_api.patch_namespaced_custom_object_scale.assert_not_called()
 
 
-@pytest.fixture
-def ascend_backend(backend):
-    capacity, api = backend
-    resource = "huawei.com/Ascend910"
-    for name, graph in api.deployments.items():
-        spec = graph["spec"]["components"][0]["podTemplate"]["spec"]
-        spec["containers"][0]["resources"] = {"limits": {resource: "4"}}
-        for pod in api.pods[name]:
-            pod.spec.containers[0].resources = client.V1ResourceRequirements(
-                requests={resource: "4"}, limits={resource: "4"}
-            )
-    return (
-        ManagedKubernetesCapacity(
-            capacity._policy, "prod", kube_api=api, accelerator_resource=resource
-        ),
-        api,
-    )
+@pytest.mark.asyncio
+async def test_managed_ascend_allows_limits_only_and_rdma(ascend_backend):
+    capacity, api = ascend_backend
+    spec = api.deployments["batch"]["spec"]["components"][0]["podTemplate"]["spec"]
+    resources = spec["containers"][0]["resources"]
+    del resources["requests"]
+    resources["limits"]["rdma.example.com/hca"] = "1"
+    for pod in api.pods["batch"]:
+        pod.spec.containers[0].resources.limits["rdma.example.com/hca"] = "1"
+    await capacity.acquire("writer")
+    assert (await capacity.observe())["batch"].settled
 
 
 @pytest.mark.asyncio
-async def test_managed_ascend_charges_live_pods_until_deletion(ascend_backend):
+@pytest.mark.parametrize("resource", ["gpu.intel.com/xe", "amd.com/gpu"])
+@pytest.mark.parametrize("init", [False, True], ids=["app", "init"])
+async def test_injected_gpu_blocks_ascend_scale(ascend_backend, resource, init):
     capacity, api = ascend_backend
     await capacity.acquire("writer")
     batch = (await capacity.observe())["batch"]
-    assert batch.observed_replicas == 2
-    await capacity.scale(
-        "batch", 1, expected_identity=batch.identity, expected_target=2
+    spec = api.pods["batch"][0].spec
+    extra = client.V1Container(
+        name="extra", resources=client.V1ResourceRequirements(limits={resource: "1"})
     )
-    assert (await capacity.observe())["batch"].observed_replicas == 2
-    api.reconcile("batch", 1)
-    api.pods["batch"].pop()
-    assert (await capacity.observe())["batch"].observed_replicas == 1
+    if init:
+        spec.init_containers = [extra]
+    else:
+        spec.containers.append(extra)
+    with pytest.raises(ManagedCapacityError, match="unexpected accelerator"):
+        await capacity.scale(
+            "batch", 1, expected_identity=batch.identity, expected_target=2
+        )
+    api.custom_api.patch_namespaced_custom_object_scale.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resource", ["gpu.intel.com/xe", "example.com/mig-1g.5gb"])
+async def test_ascend_rejects_gpu_frontend_before_claiming(ascend_backend, resource):
+    capacity, api = ascend_backend
+    container = {"name": "main", "resources": {"requests": {resource: "1"}}}
+    api.deployments["batch"]["spec"]["components"].append(
+        {
+            "name": "Frontend",
+            "type": "frontend",
+            "podTemplate": {"spec": {"containers": [container]}},
+        }
+    )
+    with pytest.raises(ManagedCapacityError, match="unexpected accelerator"):
+        await capacity.acquire("writer")
+    api.custom_api.patch_namespaced_custom_object.assert_not_called()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["mixed", "template", "drift", "fraction", "init", "projection"]
+    "case, error",
+    [
+        ("mixed", "unexpected accelerator"),
+        ("template", "unexpected accelerator"),
+        ("drift", "actual Pod GPU cost"),
+        ("conflict", "requests and limits must agree"),
+        ("fraction", "whole numbers"),
+        ("init", "init containers"),
+        ("projection", "projected GPU cost"),
+    ],
 )
-async def test_managed_ascend_rejects_invalid_capacity(ascend_backend, case):
+async def test_managed_ascend_rejects_invalid_capacity(ascend_backend, case, error):
     capacity, api = ascend_backend
     await capacity.acquire("writer")
     graph = api.deployments["batch"]
@@ -702,8 +752,11 @@ async def test_managed_ascend_rejects_invalid_capacity(ascend_backend, case):
     if case == "mixed":
         resources.limits["nvidia.com/gpu"] = "1"
     elif case == "template":
-        spec["containers"][0]["resources"]["limits"] = {"nvidia.com/gpu": "4"}
+        spec["containers"][0]["resources"] = {"limits": {"nvidia.com/gpu": "4"}}
     elif case == "drift":
+        resources.requests["huawei.com/Ascend910"] = "2"
+        resources.limits["huawei.com/Ascend910"] = "2"
+    elif case == "conflict":
         resources.requests["huawei.com/Ascend910"] = "2"
     elif case == "fraction":
         resources.requests["huawei.com/Ascend910"] = "500m"
@@ -713,5 +766,5 @@ async def test_managed_ascend_rejects_invalid_capacity(ascend_backend, case):
         ]
     else:
         graph["status"]["components"]["Worker"]["gpusPerReplica"] = 0
-    with pytest.raises(ManagedCapacityError):
+    with pytest.raises(ManagedCapacityError, match=error):
         await capacity.observe()

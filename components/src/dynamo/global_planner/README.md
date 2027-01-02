@@ -329,8 +329,11 @@ budget and pairing behavior above is unchanged.
   Ascend-only budget set `managed_allocation.accelerator_resource` to
   `huawei.com/Ascend910`. The operator must report the corresponding NPU
   count in `gpusPerReplica`. The existing GPU budget fields then count NPUs
-  across all pools. Mixed GPU and NPU budgets are unsupported. Aggregated/composite workers, Grove, multinode, DRA,
-  GPU-free mockers and changing shapes are unsupported.
+  across all pools. The planner rejects mixed GPU and NPU requests in DGD
+  templates and live Pods, including injected containers. It recognizes
+  the operator's scalar GPU names, NVIDIA resources and Ascend variants.
+  Aggregated/composite workers, Grove, multinode, DRA, GPU-free mockers and
+  changing shapes are unsupported.
 - **Positive minimum.** Every pool keeps at least one replica: existing
   Planner permissions cannot prove that a zero-target Deployment released its
   GPUs.

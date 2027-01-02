@@ -8,6 +8,7 @@ import os
 import signal
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -602,12 +603,14 @@ class Runtime:
         self.stopped.set()
 
 
-def start_entrypoint(monkeypatch, policy, capacity, controller, managed=True):
+def start_entrypoint(
+    monkeypatch, policy, capacity, controller, managed=True, **managed_settings
+):
     monkeypatch.setenv("DYN_NAMESPACE", "global-infra")
     monkeypatch.setenv("POD_NAMESPACE", "prod")
     if managed:
         monkeypatch.setattr(
-            gp_main, "ManagedKubernetesCapacity", lambda *args, **kwargs: capacity
+            gp_main, "ManagedKubernetesCapacity", Mock(return_value=capacity)
         )
         monkeypatch.setattr(
             gp_main, "ManagedAllocationController", lambda *args, **kwargs: controller
@@ -616,6 +619,7 @@ def start_entrypoint(monkeypatch, policy, capacity, controller, managed=True):
             managed_allocation=ManagedAllocationConfig(
                 policy=policy,
                 caller_namespaces={"interactive": "chat", "batch": "jobs"},
+                **managed_settings,
             )
         )
         runtime = Runtime()
@@ -633,15 +637,27 @@ def start_entrypoint(monkeypatch, policy, capacity, controller, managed=True):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "settings, expected_resource",
+    [
+        ({}, "nvidia.com/gpu"),
+        ({"accelerator_resource": "huawei.com/Ascend910"}, "huawei.com/Ascend910"),
+    ],
+)
 async def test_managed_entrypoint_serves_status_while_controller_runs(
-    policy, capacity, monkeypatch
+    policy, capacity, monkeypatch, settings, expected_resource
 ):
     controller = ManagedAllocationController(
         policy, capacity, poll_interval_seconds=0.001
     )
-    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+    runtime, task = start_entrypoint(
+        monkeypatch, policy, capacity, controller, **settings
+    )
     try:
         await asyncio.wait_for(runtime.registered.wait(), 2)
+        gp_main.ManagedKubernetesCapacity.assert_called_once_with(
+            policy, "prod", accelerator_resource=expected_resource
+        )
         assert set(runtime.endpoints) == {
             f"global-infra.GlobalPlanner.{name}"
             for name in ("scale_request", "allocation_status", "health")
@@ -820,15 +836,10 @@ async def test_managed_entrypoint_reports_error_when_both_tasks_finish(
         await asyncio.gather(task, return_exceptions=True)
 
 
-def test_managed_budget_uses_one_supported_resource(policy):
-    settings = {
-        "policy": policy,
-        "caller_namespaces": {"interactive": "chat", "batch": "jobs"},
-    }
-    assert ManagedAllocationConfig(**settings).accelerator_resource == "nvidia.com/gpu"
-    ascend = ManagedAllocationConfig(
-        **settings, accelerator_resource="huawei.com/Ascend910"
-    )
-    assert ascend.accelerator_resource == "huawei.com/Ascend910"
+def test_managed_budget_rejects_unknown_resource(policy):
     with pytest.raises(ValueError, match="accelerator_resource"):
-        ManagedAllocationConfig(**settings, accelerator_resource="example.com/device")
+        ManagedAllocationConfig(
+            policy=policy,
+            caller_namespaces={"interactive": "chat", "batch": "jobs"},
+            accelerator_resource="example.com/device",
+        )
