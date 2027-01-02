@@ -22,11 +22,15 @@ class VersionPair:
     worker: str
 
 
-def previous_release_lines(releases: dict, line: str) -> list[str]:
+def required_release_lines(line: str) -> list[str]:
     major, minor = map(int, line.split("."))
     if minor < 2:
         raise ValueError("N-2 requires two preceding minor versions in the same major")
-    required = [f"{major}.{minor - age}" for age in (1, 2)]
+    return [f"{major}.{minor - age}" for age in (1, 2)]
+
+
+def previous_release_lines(releases: dict, line: str) -> list[str]:
+    required = required_release_lines(line)
     missing = [release for release in required if release not in releases]
     if missing:
         raise ValueError(
@@ -58,16 +62,26 @@ def runtime_version(image: str) -> str:
     return match[1]
 
 
-def nightly_release_line(stable_tags: list[str]) -> str:
-    lines = [
-        (int(match[1]), int(match[2]))
-        for tag in stable_tags
-        if (match := re.fullmatch(r"v(\d+)\.(\d+)\.\d+", tag))
-    ]
-    if not lines:
+def stable_versions(tags: list[str]) -> list[tuple[int, int, int]]:
+    return sorted(
+        {
+            (int(match[1]), int(match[2]), int(match[3]))
+            for tag in tags
+            if (match := re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag))
+        },
+        reverse=True,
+    )
+
+
+def next_nightly_release_line(versions: list[tuple[int, int, int]]) -> str:
+    if not versions:
         raise ValueError("No published stable Dynamo release was found")
-    major, minor = max(lines)
-    expected = f"{major}.{minor + 1}"
+    major, minor, _ = versions[0]
+    return f"{major}.{minor + 1}"
+
+
+def nightly_release_line(stable_tags: list[str]) -> str:
+    expected = next_nightly_release_line(stable_versions(stable_tags))
     if DEFAULT_RELEASE_LINE != expected:
         raise ValueError(
             f"N-2 nightly window is stale: expected {expected}, configured "
@@ -75,6 +89,16 @@ def nightly_release_line(stable_tags: list[str]) -> str:
             "image pins in tests/deploy/n2/releases.json."
         )
     return expected
+
+
+def validate_candidate_images(line: str, frontend: str, worker: str) -> None:
+    for component, image in (("frontend", frontend), ("worker", worker)):
+        candidate_line = runtime_version(image).rsplit(".", 1)[0]
+        if candidate_line != line:
+            raise ValueError(
+                f"N-2 {component} candidate {image} is on release line "
+                f"{candidate_line}, but the selected window is {line}"
+            )
 
 
 def historical_images(releases: dict, line: str) -> list[str]:
@@ -102,9 +126,19 @@ def main() -> None:
         "--release-line",
         help="Explicit window; otherwise read published stable tags from stdin",
     )
+    parser.add_argument("--frontend-tag")
+    parser.add_argument("--worker-tag")
     args = parser.parse_args()
     try:
-        line = args.release_line or nightly_release_line(sys.stdin.read().splitlines())
+        line = args.release_line or DEFAULT_RELEASE_LINE
+        if args.frontend_tag is not None or args.worker_tag is not None:
+            if not args.frontend_tag or not args.worker_tag:
+                raise ValueError("N-2 requires both frontend and worker candidate tags")
+            validate_candidate_images(
+                line, f"frontend:{args.frontend_tag}", f"worker:{args.worker_tag}"
+            )
+        if not args.release_line:
+            nightly_release_line(sys.stdin.read().splitlines())
         releases = json.loads(RELEASE_CATALOG.read_text())
         images = historical_images(releases, line)
     except ValueError as error:
