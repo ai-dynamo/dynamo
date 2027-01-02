@@ -352,7 +352,8 @@ def update_dynamo_config_with_engine(
         dynamo_config.endpoint = parsed_ep
 
     if dynamo_config.custom_jinja_template is not None:
-        if dynamo_config.use_vllm_tokenizer:
+        # A rerank worker always renders its score template itself.
+        if dynamo_config.use_vllm_tokenizer and not dynamo_config.rerank_worker:
             raise ValueError(
                 "Cannot use --custom-jinja-template with --use-vllm-tokenizer: "
                 "the worker renders with the model's own chat template. Remove "
@@ -403,6 +404,8 @@ def _unsupported_fpm_trace_role(dynamo_config: Config) -> Optional[str]:
         return "classify"
     if dynamo_config.transcription_worker:
         return "transcription"
+    if dynamo_config.rerank_worker:
+        return "rerank"
     if dynamo_config.headless:
         return "headless"
     if dynamo_config.disaggregation_mode == DisaggregationMode.ENCODE:
@@ -413,7 +416,9 @@ def _unsupported_fpm_trace_role(dynamo_config: Config) -> Optional[str]:
 def _forward_pass_metrics_enabled(dynamo_config: Config) -> bool:
     """Resolve FPM activation without changing the legacy explicit-port path."""
     if envs.is_set("DYN_FORWARDPASS_METRIC_PORT"):
-        return True
+        # The operator sets the port on every worker, but nothing relays a
+        # rerank worker's metrics.
+        return not dynamo_config.rerank_worker
     if not dynamo_config.fpm_trace:
         return False
 
@@ -435,7 +440,11 @@ def update_engine_config_with_dynamo(
 ) -> None:
     """Update engine config based on Dynamo config."""
     if engine_config.enable_prefix_caching is None:
-        if dynamo_config.embedding_worker or dynamo_config.classify_worker:
+        if dynamo_config.rerank_worker:
+            # vLLM enables it where the model supports it. Decoder rerankers
+            # such as Qwen3-Reranker reuse the template and query prefix.
+            logger.debug("Rerank worker: leaving prefix caching to vLLM's default")
+        elif dynamo_config.embedding_worker or dynamo_config.classify_worker:
             # Pooling engines never decode, so prefix caching buys nothing —
             # and force-enabling it crashes models vLLM itself would leave it
             # off for (e.g. ModernBERT's hybrid local/global attention dies

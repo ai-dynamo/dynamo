@@ -8,6 +8,7 @@ framework is not installed in the current container.
 
 import importlib
 import importlib.util
+import os
 import sys
 import warnings
 
@@ -150,3 +151,11 @@ def make_cli_args_fixture(module_name: str):
         return set_args
 
     return mock_cli_args
+
+
+@pytest.fixture(autouse=True)
+def _clear_dyn_vllm_env(monkeypatch):
+    """Drop inherited DYN_VLLM_* settings, which act as CLI defaults."""
+    for name in list(os.environ):
+        if name.startswith("DYN_VLLM_"):
+            monkeypatch.delenv(name)

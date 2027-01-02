@@ -24,6 +24,7 @@ from dynamo.vllm.health_check import (
     VllmHealthCheckPayload,
     VllmOmniHealthCheckPayload,
     VllmPrefillHealthCheckPayload,
+    VllmRerankHealthCheckPayload,
     VllmTranscriptionHealthCheckPayload,
 )
 
@@ -34,6 +35,13 @@ pytestmark = [
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
 ]
+
+
+@pytest.fixture(autouse=True)
+def _clear_payload_override(monkeypatch):
+    """Tests of the default payloads must not see an inherited override."""
+    monkeypatch.delenv("DYN_HEALTH_CHECK_PAYLOAD", raising=False)
+
 
 PAYLOAD_FACTORIES = [
     pytest.param(VllmHealthCheckPayload, id="VllmHealthCheckPayload"),
@@ -47,6 +55,7 @@ PAYLOAD_FACTORIES = [
         VllmEmbeddingHealthCheckPayload,
         id="VllmEmbeddingHealthCheckPayload",
     ),
+    pytest.param(VllmRerankHealthCheckPayload, id="VllmRerankHealthCheckPayload"),
 ]
 
 
@@ -69,6 +78,15 @@ def test_env_override_preserves_marker(monkeypatch, make):
         ),
     )
     assert make().to_dict().get(HEALTH_CHECK_KEY) is True
+
+
+def test_rerank_env_override_replaces_probe(monkeypatch):
+    override = {"query": "custom query", "documents": ["custom document"]}
+    monkeypatch.setenv("DYN_HEALTH_CHECK_PAYLOAD", json.dumps(override))
+
+    payload = VllmRerankHealthCheckPayload(model_name="reranker").to_dict()
+
+    assert payload == {**override, HEALTH_CHECK_KEY: True}
 
 
 def test_embedding_payload_shape_matches_handler_contract():
@@ -161,3 +179,14 @@ def test_mask_mode_canary_passes_vllm_sampling_checks(cls):
     params = build_sampling_params_openai(text_payload, {})
     assert params.temperature > 0
     assert params.top_k > 0
+
+
+def test_rerank_payload_shape_matches_handler_contract():
+    """``VllmRerankHealthCheckPayload`` must produce the ``{model, query,
+    documents}`` shape that ``RerankWorkerHandler.generate`` reads."""
+    payload = VllmRerankHealthCheckPayload(
+        model_name="BAAI/bge-reranker-v2-m3"
+    ).to_dict()
+    assert payload["model"] == "BAAI/bge-reranker-v2-m3"
+    assert payload["query"] == "probe"
+    assert payload["documents"] == ["probe"]
