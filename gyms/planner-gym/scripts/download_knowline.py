@@ -11,7 +11,7 @@ from pathlib import Path
 from huggingface_hub import snapshot_download
 
 MODEL = "PelaAI/KnowLine-31B-Gen1"
-REVISION = "8f052a8130e599b53e5324c34f0f5ff90696e1c6"
+REVISION = "7d21f7832d0db289f533cd0c22b2cc604cd925d5"
 
 
 def main():

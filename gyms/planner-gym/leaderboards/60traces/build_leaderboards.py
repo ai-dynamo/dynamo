@@ -51,6 +51,9 @@ PLANNER_NOTES = {
 KNOWLINE_RUN_LABEL = "KnowLine-31B"
 KNOWLINE_MODEL = "PelaAI/KnowLine-31B-Gen1"
 KNOWLINE_REVISION = "8f052a8130e599b53e5324c34f0f5ff90696e1c6"
+# The revision new runs download. Hugging Face no longer serves KNOWLINE_REVISION;
+# the publisher squashed the history and states that the weights are unchanged.
+KNOWLINE_SERVED_REVISION = "7d21f7832d0db289f533cd0c22b2cc604cd925d5"
 PAGES = [
     ("index.html", None),
     ("aggregated.html", "agg"),
@@ -370,10 +373,11 @@ def validate_record(record, case, expected_job):
             and model.get("provider") == "self_hosted",
             "KnowLine decision model/provider mismatch",
         )
+        revision = model.get("revision")
         require(
-            model.get("revision") == KNOWLINE_REVISION
+            revision in (KNOWLINE_REVISION, KNOWLINE_SERVED_REVISION)
             and report.get("match", {}).get("labels", {}).get("model_revision")
-            == KNOWLINE_REVISION,
+            == revision,
             "KnowLine model revision mismatch",
         )
         require(

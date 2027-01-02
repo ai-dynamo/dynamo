@@ -100,8 +100,12 @@ def test_selection_covers_all_six_planners_without_paid_jev(campaign):
         assert sum(j["planner"] == "knowline31b" for j in batch) <= 1
 
 
-def test_all_generated_configs_preserve_each_cases_gpu_budget(campaign, tmp_path):
+def test_all_generated_configs_preserve_each_cases_gpu_budget(
+    campaign, tmp_path, monkeypatch
+):
     jobs, policy = campaign
+    monkeypatch.syspath_prepend(str(ROOT / "leaderboards/60traces"))
+    served = importlib.import_module("build_leaderboards").KNOWLINE_SERVED_REVISION
     fixture = tmp_path / "tiny.jsonl"
     fixture.write_text(
         '{"timestamp":0,"input_length":16,"output_length":8,"hash_ids":[1]}\n'
@@ -147,6 +151,8 @@ def test_all_generated_configs_preserve_each_cases_gpu_budget(campaign, tmp_path
             assert scaler.type == "jev" and scaler.name == "KnowLine-31B"
             assert scaler.config["provider"] == "self_hosted"
             assert resolved.labels["model_revision"] == policy["knowline"]["revision"]
+            # Publication accepts a new run only at the revision it validates.
+            assert policy["knowline"]["revision"] == served
         targets = feasible_worker_targets(resolved.backend, scaler)
         p_cost = (
             resolved.backend.engines.prefill.num_gpus if scaler.start.prefill else 0

@@ -9,26 +9,29 @@ import os
 import export_completed
 import pytest
 import yaml
+from build_leaderboards import KNOWLINE_SERVED_REVISION
 from export_completed import export, resident_audit
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
 
-def result_text(requests=10):
-    return json.dumps(
-        {
-            "results": [
-                {
-                    "status": "ok",
-                    "runtime": {"gpu_budget": 20},
-                    "raw_metrics": {
-                        "attempted_requests": requests,
-                        "completed_requests": requests,
-                    },
-                }
-            ]
-        }
-    )
+def result_text(requests=10, revision=None):
+    """A successful result; a KnowLine run labels the model revision it served."""
+    value = {
+        "results": [
+            {
+                "status": "ok",
+                "runtime": {"gpu_budget": 20},
+                "raw_metrics": {
+                    "attempted_requests": requests,
+                    "completed_requests": requests,
+                },
+            }
+        ]
+    }
+    if revision is not None:
+        value["match"] = {"labels": {"model_revision": revision}}
+    return json.dumps(value)
 
 
 def one_job_campaign(tmp_path, draining=False):
@@ -188,6 +191,7 @@ def knowline_campaign(tmp_path, **receipt):
     attempt = campaign / "cases/case/attempt-001"
     attempt.mkdir(parents=True)
     result = result.rename(attempt / "results.json")
+    result.write_text(result_text(revision=KNOWLINE_SERVED_REVISION))
     session.rename(attempt / "session")
     (campaign / "config.yaml").rename(attempt / "config.yaml")
     (campaign / "plan.json").write_text(
@@ -216,8 +220,9 @@ def test_a_knowline_audit_counts_only_for_the_result_it_was_made_for(tmp_path):
     export(campaign, output, knowline=True)
     saved = json.loads((output / "case-knowline31b.json").read_text())
     assert saved["budget_audit"] == PASSING
+    assert saved["decision_model"]["revision"] == KNOWLINE_SERVED_REVISION
     # Another successful replay replaces the file: the receipt is not about it.
-    result.write_text(result_text(requests=12))
+    result.write_text(result_text(requests=12, revision=KNOWLINE_SERVED_REVISION))
     later = (output / "case-knowline31b.json").stat().st_mtime_ns + 10**9
     os.utime(result, ns=(later, later))
     with pytest.raises(ValueError, match="differs from its completion receipt"):

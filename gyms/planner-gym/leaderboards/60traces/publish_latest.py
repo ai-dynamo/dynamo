@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -27,20 +28,34 @@ from extract_timelines import exclusive, import_timelines, save
 from import_results import experiment_setup, portable, static_entry
 
 ROOT = Path(__file__).parent
+sys.path.insert(0, str(ROOT.resolve().parents[1] / "scripts"))
+from prepare_comparison import (  # noqa: E402
+    PER_CASE,
+    load_autoscaler_configs,
+    load_planner_configs,
+)
 
 
-def planner_settings(configs=CONFIGS):
-    """Dynamo-planner's `planner_config` of each case, as the comparison policy names it."""
+def per_case_settings(configs=CONFIGS):
+    """The settings of each case per planner, as the comparison policy names them.
+
+    Returns {planner: {case_id: mapping}}; a planner without a per-case file is absent.
+    """
     policy = yaml.safe_load((configs / "comparison.yaml").read_text())
-    name = policy.get("dynamo_planner_config")
-    if name is None:
-        return {}
-    return json.loads((configs / name).read_text())["cases"]
+    settings = load_autoscaler_configs(policy, configs)
+    planner = load_planner_configs(policy, configs)
+    if planner is not None:
+        settings["planner"] = planner
+    return settings
 
 
-def unapplied_settings(record, settings):
-    """The per-case settings a Dynamo-planner run did not use: {key: (configured, recorded)}."""
-    ran = record["report"]["results"][0]["runtime"].get("planner_config", {})
+def unapplied_settings(record, settings, field):
+    """The per-case settings a run did not use: {key: (configured, recorded)}.
+
+    `field` is the runtime field that records the planner's settings, as
+    `PER_CASE` names it.
+    """
+    ran = record["report"]["results"][0]["runtime"].get(field, {})
     return {
         key: (value, ran.get(key))
         for key, value in settings.items()
@@ -77,10 +92,10 @@ def refresh(inputs, exports, *, diagnostics=(), settings=None):
     """Merge exported results into `inputs`; return the report of the new snapshot.
 
     One publisher at a time merges into `inputs`, and a rejected export leaves
-    the previous snapshot as it was. `settings` is Dynamo-planner's
-    `planner_config` of each case and defaults to the one the comparison policy
-    names. A Dynamo-planner export that did not run with it is rejected: the
-    leaderboard ranks the per-case runs.
+    the previous snapshot as it was. `settings` maps a planner to the settings
+    of each case and defaults to the files the comparison policy names. An
+    export of a planner in `settings` that did not run with its case's settings
+    is rejected: the leaderboard ranks the per-case runs.
     """
     with exclusive(inputs):
         return staged_merge(inputs, exports, diagnostics, settings)
@@ -93,7 +108,7 @@ def staged_merge(inputs, exports, diagnostics=(), settings=None):
     holds `exclusive(inputs)`.
     """
     if settings is None:
-        settings = planner_settings()
+        settings = per_case_settings()
     with tempfile.TemporaryDirectory(
         prefix=".refresh-", dir=inputs.parent
     ) as temporary:
@@ -163,13 +178,17 @@ def merge_exports(inputs, exports, diagnostics, settings):
                 != "completed"
             ):
                 raise ValueError("Result validation failed: " + job_id)
-            if job["planner"] == "planner" and settings:
-                if job["case_id"] not in settings:
-                    raise ValueError("No per-case planner configuration: " + job_id)
-                unapplied = unapplied_settings(value, settings[job["case_id"]])
+            planner = job["planner"]
+            if planner in settings:
+                wanted = settings[planner]
+                if job["case_id"] not in wanted:
+                    raise ValueError(f"No per-case {planner} configuration: {job_id}")
+                unapplied = unapplied_settings(
+                    value, wanted[job["case_id"]], PER_CASE[planner][1]
+                )
                 if unapplied:
                     raise ValueError(
-                        f"{job_id} did not run with its per-case planner "
+                        f"{job_id} did not run with its per-case {planner} "
                         f"configuration: {sorted(unapplied)}"
                     )
             updates[job_id] = value

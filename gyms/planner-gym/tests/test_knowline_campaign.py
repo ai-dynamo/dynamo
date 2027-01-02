@@ -95,7 +95,7 @@ def test_model_manifest_must_cover_every_serving_input(tmp_path):
 
 def test_failed_server_launch_closes_its_log(tmp_path, monkeypatch):
     monkeypatch.setattr(campaign, "BASE", tmp_path)
-    model = tmp_path / "models/KnowLine-31B-Gen1-8f052a8"
+    model = tmp_path / "models/KnowLine-31B-Gen1-7d21f78"
     model.mkdir(parents=True)
     model_snapshot(model)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
@@ -117,7 +117,7 @@ def test_failed_server_launch_closes_its_log(tmp_path, monkeypatch):
 @pytest.mark.parametrize("outcome", ["healthy", "exited", "interrupted"])
 def test_only_a_healthy_server_outlives_its_startup(tmp_path, monkeypatch, outcome):
     monkeypatch.setattr(campaign, "BASE", tmp_path)
-    model = tmp_path / "models/KnowLine-31B-Gen1-8f052a8"
+    model = tmp_path / "models/KnowLine-31B-Gen1-7d21f78"
     model.mkdir(parents=True)
     model_snapshot(model)
     process = Mock()
