@@ -785,10 +785,14 @@ class VllmMultimodalRequestProcessor:
         if not multi_modal_data:
             return None
         if self._model_family is ModelFamily.QWEN_VL:
+            vllm_config = getattr(self.engine_client, "vllm_config", None)
             return build_qwen_embedding_params(
                 multi_modal_data,
                 self._qwen_grid_params,
                 mm_processor_kwargs,
+                None
+                if vllm_config is None
+                else vllm_config.model_config.multimodal_config,
             )
         return {"expanded_prompt_token_ids": prompt_token_ids}
 
