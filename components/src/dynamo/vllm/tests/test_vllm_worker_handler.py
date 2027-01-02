@@ -880,17 +880,24 @@ def _make_decode_handler(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("input_ids", "engine_ids", "opted_in", "first_chunk_only"),
+    ("input_ids", "engine_ids", "opt_in", "first_chunk_only"),
     [
-        ([1, 99, 2], [1, 99, 99, 99, 2], True, False),
-        ([1, 99, 2], [1, 99, 99, 99, 2], True, True),
-        ([1, 99, 99, 99, 2], [1, 99, 99, 99, 2], True, False),
-        ([1, 99, 2], [1, 99, 99, 99, 2], False, False),
+        ([1, 99, 2], [1, 99, 99, 99, 2], "raw", False),
+        ([1, 99, 2], [1, 99, 99, 99, 2], "raw", True),
+        ([1, 99, 99, 99, 2], [1, 99, 99, 99, 2], "raw", False),
+        ([1, 99, 2], [1, 99, 99, 99, 2], "preprocessed", False),
+        ([1, 99, 2], [1, 99, 99, 99, 2], None, False),
     ],
-    ids=["engine-expands", "first-chunk-prompt", "already-expanded", "opt-out"],
+    ids=[
+        "engine-expands",
+        "first-chunk-prompt",
+        "already-expanded",
+        "preprocessed-opt-in",
+        "opt-out",
+    ],
 )
 async def test_engine_data_uses_effective_engine_prompt(
-    input_ids, engine_ids, opted_in, first_chunk_only
+    input_ids, engine_ids, opt_in, first_chunk_only
 ):
     handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
     request = {
@@ -899,8 +906,10 @@ async def test_engine_data_uses_effective_engine_prompt(
         "stop_conditions": {"max_tokens": 2},
         "output_options": {"logprobs": 1},
     }
-    if opted_in:
+    if opt_in == "raw":
         request["nvext"] = {"extra_fields": ["engine_data"]}
+    elif opt_in == "preprocessed":
+        request["extra_args"] = {"nvext": {"extra_fields": ["engine_data"]}}
     handler._multimodal_request_processor.prepare_input = AsyncMock(
         return_value=PreparedMultimodalInput(
             request=request, multi_modal_data=None, mm_processor_kwargs=None
@@ -942,7 +951,7 @@ async def test_engine_data_uses_effective_engine_prompt(
     ]
     assert [chunk["token_ids"] for chunk in chunks] == [[11], [12]]
     assert "engine_data" not in chunks[0]
-    if opted_in:
+    if opt_in:
         metadata = chunks[-1]["engine_data"]
         assert metadata["prompt_token_ids"] == engine_ids
         assert metadata["completion_token_ids"] == [11, 12]

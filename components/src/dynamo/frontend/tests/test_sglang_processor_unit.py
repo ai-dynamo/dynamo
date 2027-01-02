@@ -8047,6 +8047,10 @@ class TestUtilities:  # (mixed — see per-test annotations)
         )
         assert not nvext_extra_field_requested({"nvext": {}}, "stop_reason")
         assert not nvext_extra_field_requested({}, "stop_reason")
+        assert not nvext_extra_field_requested(
+            {"extra_args": {"nvext": {"extra_fields": ["stop_reason"]}}},
+            "stop_reason",
+        )
 
 
 # ---------------------------------------------------------------------------
