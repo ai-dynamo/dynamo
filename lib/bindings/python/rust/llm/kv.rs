@@ -301,6 +301,11 @@ struct KvIndexerCli {
     #[arg(long)]
     mm_request_cache_scope: bool,
 
+    /// Image placeholder ID for initial vLLM workers with caller-supplied
+    /// placeholder-only image ranges and universal block hashes.
+    #[arg(long)]
+    universal_image_token_id: Option<u32>,
+
     /// Initial workers registered via --workers send one remove per block however
     /// many times they stored it (SGLang), so repeated stores are not counted
     #[arg(long)]
@@ -325,6 +330,20 @@ struct KvIndexerCli {
     /// Use local timezone for access log timestamps (default: UTC)
     #[arg(long)]
     access_log_local_time: bool,
+}
+
+#[cfg(all(test, feature = "kv-indexer"))]
+mod kv_indexer_cli_tests {
+    use super::*;
+
+    #[test]
+    fn universal_image_token_id_requires_explicit_configuration() {
+        let defaults = KvIndexerCli::try_parse_from(["indexer"]).unwrap();
+        assert_eq!(defaults.universal_image_token_id, None);
+        let cli =
+            KvIndexerCli::try_parse_from(["indexer", "--universal-image-token-id", "0"]).unwrap();
+        assert_eq!(cli.universal_image_token_id, Some(0));
+    }
 }
 
 pub fn run_kv_indexer_cli<I, T>(args: I) -> anyhow::Result<()>
@@ -357,6 +376,7 @@ where
             routing_group: cli.routing_group,
             engine_owned_mm_identity: cli.engine_owned_mm_identity,
             mm_request_cache_scope: cli.mm_request_cache_scope,
+            universal_image_token_id: cli.universal_image_token_id,
             idempotent_stores: cli.idempotent_stores,
             peers: cli.peers,
             access_log: cli.access_log,

@@ -29,6 +29,8 @@ pub struct IndexerConfig {
     /// Initial `workers` derive multimodal pad values from engine identities.
     pub engine_owned_mm_identity: bool,
     pub mm_request_cache_scope: bool,
+    /// Placeholder ID for initial sources that supply universal image keys.
+    pub universal_image_token_id: Option<u32>,
     /// Initial `workers` send one remove per block however many times they stored it.
     pub idempotent_stores: bool,
     pub peers: Option<String>,
@@ -72,6 +74,11 @@ pub fn parse_workers(s: &str) -> anyhow::Result<Vec<(u64, u32, String)>> {
 }
 
 pub async fn run_server(config: IndexerConfig) -> anyhow::Result<()> {
+    super::server::validate_image_source(
+        config.universal_image_token_id,
+        config.engine_owned_mm_identity,
+        config.mm_request_cache_scope,
+    )?;
     let cancel_token = CancellationToken::new();
     let shutdown_token = cancel_token.clone();
     tokio::spawn(async move {
@@ -169,6 +176,7 @@ async fn run_common(
                     None,
                     config.engine_owned_mm_identity,
                     config.mm_request_cache_scope,
+                    config.universal_image_token_id,
                     config.idempotent_stores,
                 )
                 .await?;
@@ -216,6 +224,39 @@ async fn run_common(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn initial_workers_reject_conflicting_image_contracts() {
+        for (engine_owned_mm_identity, mm_request_cache_scope) in [(true, false), (false, true)] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_server(IndexerConfig {
+                    block_size: Some(4),
+                    port: 0,
+                    threads: 1,
+                    workers: Some("7=inproc://initial-image-worker".into()),
+                    model_name: "model".into(),
+                    routing_group: "default".into(),
+                    engine_owned_mm_identity,
+                    mm_request_cache_scope,
+                    universal_image_token_id: Some(999),
+                    idempotent_stores: false,
+                    peers: None,
+                    access_log: None,
+                    trace_id_header: HeaderName::from_static("x-request-id"),
+                    access_log_local_time: false,
+                }),
+            )
+            .await
+            .expect("invalid settings must fail before the server starts");
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("universal_image_token_id")
+            );
+        }
+    }
 
     #[test]
     fn test_parse_workers() {

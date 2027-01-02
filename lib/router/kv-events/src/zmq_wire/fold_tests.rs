@@ -169,18 +169,23 @@ fn decode(bytes: &[u8]) -> RawKvEvent {
     from_slice(bytes).expect("the event decodes")
 }
 
-fn folds(raw: &RawKvEvent) -> Option<&[bool]> {
+fn folds(raw: &RawKvEvent) -> Option<Vec<bool>> {
     let RawKvEvent::BlockStored {
-        extra_key_folds, ..
+        vllm_extra_keys, ..
     } = raw
     else {
         panic!("expected BlockStored, got {raw:?}");
     };
-    extra_key_folds.as_deref()
+    let flags: Vec<_> = vllm_extra_keys
+        .as_ref()?
+        .iter()
+        .map(|key| matches!(key, BlockExtraKeys::Fold))
+        .collect();
+    flags.iter().any(|&fold| fold).then_some(flags)
 }
 
 fn folded_blocks(store: &Store, form: Form) -> Option<Vec<bool>> {
-    folds(&decode(&store.encode(form))).map(<[bool]>::to_vec)
+    folds(&decode(&store.encode(form)))
 }
 
 /// The local hashes a store indexes.
@@ -412,7 +417,7 @@ fn unknown_key_shapes_decode_and_keep_the_batch() {
                 .unwrap_or_else(|error| panic!("{shape} ({form:?}): {error}"));
             let [stored, removed] = <[RawKvEvent; 2]>::try_from(decoded.events).unwrap();
             assert_eq!(
-                folds(&stored),
+                folds(&stored).as_deref(),
                 Some(&[false, true, false][..]),
                 "{shape} ({form:?})"
             );

@@ -100,6 +100,8 @@ pub struct ListenerInfo {
     endpoint: String,
     engine_owned_mm_identity: bool,
     mm_request_cache_scope: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    universal_image_token_id: Option<u32>,
     idempotent_stores: bool,
     status: ListenerStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,6 +159,7 @@ pub struct ListenerRecord {
     replay_endpoint: Option<String>,
     pub(super) engine_owned_mm_identity: bool,
     pub(super) mm_request_cache_scope: bool,
+    pub(super) universal_image_token_id: Option<u32>,
     pub(super) checkpoint_block_ids: AtomicBool,
     pub(super) idempotent_stores: bool,
     pub(super) block_size: u32,
@@ -180,6 +183,7 @@ impl ListenerRecord {
         replay_endpoint: Option<String>,
         engine_owned_mm_identity: bool,
         mm_request_cache_scope: bool,
+        universal_image_token_id: Option<u32>,
         idempotent_stores: bool,
         block_size: u32,
         indexer: Indexer,
@@ -190,6 +194,7 @@ impl ListenerRecord {
             replay_endpoint,
             engine_owned_mm_identity,
             mm_request_cache_scope,
+            universal_image_token_id,
             checkpoint_block_ids: AtomicBool::new(mm_request_cache_scope),
             idempotent_stores,
             block_size,
@@ -199,6 +204,7 @@ impl ListenerRecord {
                 block_size,
                 engine_owned_mm_identity,
                 mm_request_cache_scope,
+                universal_image_token_id,
             ))),
             runtime: Mutex::new(ListenerRuntime {
                 status: ListenerStatus::Pending,
@@ -398,6 +404,7 @@ impl ListenerRecord {
             endpoint: self.endpoint.clone(),
             engine_owned_mm_identity: self.engine_owned_mm_identity,
             mm_request_cache_scope: self.mm_request_cache_scope,
+            universal_image_token_id: self.universal_image_token_id,
             idempotent_stores: self.idempotent_stores,
             status: runtime.status,
             last_error: runtime.last_error.clone(),
@@ -698,6 +705,7 @@ impl WorkerRegistry {
         replay_endpoint: Option<String>,
         engine_owned_mm_identity: bool,
         mm_request_cache_scope: bool,
+        universal_image_token_id: Option<u32>,
         idempotent_stores: bool,
     ) -> Result<()> {
         let _worker = self.lock_worker_operation(instance_id).await;
@@ -724,6 +732,7 @@ impl WorkerRegistry {
             replay_endpoint,
             engine_owned_mm_identity,
             mm_request_cache_scope,
+            universal_image_token_id,
             idempotent_stores,
             block_size,
             indexer,
@@ -1156,6 +1165,7 @@ pub(crate) struct TestSource {
     pub(crate) block_size: u32,
     pub(crate) engine_owned: bool,
     pub(crate) translated: bool,
+    pub(crate) universal_image_token_id: Option<u32>,
 }
 
 #[cfg(test)]
@@ -1170,6 +1180,7 @@ impl TestSource {
             block_size: 4,
             engine_owned: translated,
             translated,
+            universal_image_token_id: None,
         }
     }
 }
@@ -1191,6 +1202,7 @@ impl WorkerRegistry {
             None,
             source.engine_owned,
             source.translated,
+            source.universal_image_token_id,
             true,
         )
         .await
@@ -1239,6 +1251,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await
@@ -1281,6 +1294,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await
@@ -1314,6 +1328,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await
@@ -1331,6 +1346,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             false,
         );
         tokio::pin!(registration);
@@ -1384,11 +1400,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_records_engine_owned_mm_identity_per_listener() {
+    async fn register_records_image_settings_per_listener() {
         let registry = test_registry();
-        for (dp_rank, engine_owned, scoped) in
-            [(0, false, false), (1, true, false), (2, true, true)]
-        {
+        for (dp_rank, engine_owned, scoped, placeholder) in [
+            (0, false, false, Some(0)),
+            (1, true, false, None),
+            (2, true, true, None),
+        ] {
             registry
                 .register(
                     1,
@@ -1400,6 +1418,7 @@ mod tests {
                     None,
                     engine_owned,
                     scoped,
+                    placeholder,
                     false,
                 )
                 .await
@@ -1413,6 +1432,12 @@ mod tests {
         assert!(entry.listeners[&2].mm_request_cache_scope);
         drop(entry);
         let listed = serde_json::to_value(registry.list()).unwrap();
+        assert_eq!(listed[0]["listeners"]["0"]["universal_image_token_id"], 0);
+        assert!(
+            listed[0]["listeners"]["1"]
+                .get("universal_image_token_id")
+                .is_none()
+        );
         assert_eq!(
             listed[0]["listeners"]["1"]["engine_owned_mm_identity"],
             true
@@ -1435,6 +1460,7 @@ mod tests {
                     None,
                     false,
                     false,
+                    None,
                     idempotent_stores,
                 )
                 .await
@@ -1468,6 +1494,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await
@@ -1484,6 +1511,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await
@@ -1523,6 +1551,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await
@@ -1549,6 +1578,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await
@@ -1583,6 +1613,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await
@@ -1617,6 +1648,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await
@@ -1633,6 +1665,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await
@@ -1838,6 +1871,7 @@ mod tests {
                 replay_endpoint,
                 false,
                 false,
+                None,
                 false,
             )
             .await

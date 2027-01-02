@@ -16,8 +16,11 @@ pub struct ZmqNormalizerSnapshot {
 
 impl ZmqEventNormalizer {
     pub fn snapshot(&self) -> Result<ZmqNormalizerSnapshot, rmp_serde::encode::Error> {
-        // Older readers cannot resume a native source that translates block IDs.
-        let version = if self.engine_mm.translate_native_ids {
+        // Older readers cannot resume universal sources. They can translate
+        // native IDs or keep them, so version 4 carries that choice in state.
+        let version = if self.universal_image_token_id.is_some() {
+            4
+        } else if self.engine_mm.translate_native_ids {
             3
         } else {
             2
@@ -30,8 +33,9 @@ impl ZmqEventNormalizer {
         block_size: u32,
         engine_owned_mm_identity: bool,
         mm_request_cache_scope: bool,
+        universal_image_token_id: Option<u32>,
     ) -> Result<Self, String> {
-        if !matches!(snapshot.version, 2 | 3) {
+        if !matches!(snapshot.version, 2..=4) {
             return Err("unsupported normalizer snapshot version".to_string());
         }
         let mut restored: Self =
@@ -39,7 +43,10 @@ impl ZmqEventNormalizer {
         if restored.kv_block_size != block_size
             || restored.engine_mm.engine_owned() != engine_owned_mm_identity
             || restored.engine_mm.request_cache_scope != mm_request_cache_scope
-            || restored.engine_mm.translate_native_ids != (snapshot.version == 3)
+            || restored.universal_image_token_id != universal_image_token_id
+            || restored.universal_image_token_id.is_some() != (snapshot.version == 4)
+            || (snapshot.version < 4
+                && restored.engine_mm.translate_native_ids != (snapshot.version == 3))
         {
             return Err("normalizer snapshot does not match the registered source".to_string());
         }
@@ -77,11 +84,13 @@ mod tests {
                 let mut downgraded = snapshot.clone();
                 downgraded.version = 2;
                 assert!(
-                    ZmqEventNormalizer::restore_snapshot(&downgraded, 4, false, false).is_err()
+                    ZmqEventNormalizer::restore_snapshot(&downgraded, 4, false, false, None)
+                        .is_err()
                 );
             }
             let state: serde_json::Value = rmp_serde::from_slice(&snapshot.state).unwrap();
             for field in [
+                "universal_image_token_id",
                 "recurrent_groups",
                 "recurrent_presence",
                 "recurrent_copies",
@@ -90,12 +99,35 @@ mod tests {
                 assert!(!state.as_object().unwrap().contains_key(field), "{field}");
             }
             let restored =
-                ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false, false).unwrap();
+                ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false, false, None).unwrap();
             assert_eq!(restored.uses_routing_block_ids(), translate);
             assert!(restored.recurrent_groups.is_none());
             assert!(restored.recurrent_presence.is_empty());
             assert!(restored.recurrent_copies.is_empty());
             assert!(!restored.idempotent_stores);
+        }
+    }
+
+    #[test]
+    fn universal_image_source_round_trips_with_and_without_translated_ids() {
+        for translate in [false, true] {
+            let mut normalizer =
+                ZmqEventNormalizer::new(4).with_universal_image_token_id(Some(999));
+            if translate {
+                normalizer.translate_native_block_ids();
+            }
+            let mut snapshot = normalizer.snapshot().unwrap();
+            assert_eq!(snapshot.version, 4);
+            let restore = |snapshot: &ZmqNormalizerSnapshot, id| {
+                ZmqEventNormalizer::restore_snapshot(snapshot, 4, false, false, id)
+            };
+            let restored = restore(&snapshot, Some(999)).unwrap();
+            assert_eq!(restored.uses_routing_block_ids(), translate);
+            assert_eq!(restored.universal_image_token_id, Some(999));
+            assert!(restore(&snapshot, Some(998)).is_err());
+            assert!(restore(&snapshot, None).is_err());
+            snapshot.version = if translate { 3 } else { 2 };
+            assert!(restore(&snapshot, Some(999)).is_err());
         }
     }
 
@@ -106,10 +138,10 @@ mod tests {
             .with_mm_request_cache_scope(true)
             .snapshot()
             .unwrap();
-        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 8, true, true).is_err());
-        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false, true).is_err());
-        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, true, false).is_err());
+        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 8, true, true, None).is_err());
+        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false, true, None).is_err());
+        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, true, false, None).is_err());
         snapshot.version = 1;
-        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, true, true).is_err());
+        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, true, true, None).is_err());
     }
 }

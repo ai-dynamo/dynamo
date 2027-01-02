@@ -9,9 +9,7 @@ use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use dynamo_kv_hashing::multimodal::{BlockExtraInfo, BlockMmObjectInfo};
 
-use super::extra_keys::{
-    extra_keys_to_block_mm_infos, extra_keys_to_cache_namespace, unmapped_extra_key_folds,
-};
+use super::extra_keys::{decode_extra_keys, extra_keys_to_cache_namespace, marker_infos};
 use super::filter::{KvCacheEventMetadata, KvCacheEventTrailingField, KvCacheSpecKind};
 use super::trtllm::{self, MapTokenIds};
 use super::types::{
@@ -192,20 +190,21 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                 let cache_namespace = cache_namespace.unwrap_or(None).or_else(|| {
                     extra_keys_to_cache_namespace(extra_keys.as_deref(), lora_name.as_deref())
                 });
-                let extra_key_folds = unmapped_extra_key_folds(
-                    extra_keys.as_deref(),
+                // SGLang routing-label spans take precedence; SGLang never sends
+                // vLLM-style extra_keys multimodal hashes.
+                let explicit_infos = mm_routing_spans
+                    .flatten()
+                    .map(mm_routing_spans_to_block_mm_infos)
+                    .or_else(|| block_mm_infos.flatten());
+                let read_image_pairs = explicit_infos.is_none();
+                let block_mm_infos = explicit_infos.or_else(|| marker_infos(extra_keys.as_deref()));
+                let vllm_extra_keys = decode_extra_keys(
+                    extra_keys,
                     block_hashes.len(),
                     lora_name.as_deref(),
                     cache_namespace.as_deref(),
+                    read_image_pairs,
                 );
-                // SGLang routing-label spans take precedence; SGLang never sends
-                // vLLM-style extra_keys multimodal hashes.
-                let block_mm_infos = match mm_routing_spans.unwrap_or(None) {
-                    Some(spans) => Some(mm_routing_spans_to_block_mm_infos(spans)),
-                    None => block_mm_infos
-                        .unwrap_or(None)
-                        .or_else(|| extra_keys_to_block_mm_infos(extra_keys)),
-                };
                 Ok(RawKvEvent::BlockStored {
                     block_hashes,
                     parent_block_hash: parent_block_hash.unwrap_or(None),
@@ -223,7 +222,7 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                     locality: locality.unwrap_or(None),
                     ownership: ownership.unwrap_or(None),
                     session_id: session_id.unwrap_or(None),
-                    extra_key_folds,
+                    vllm_extra_keys,
                 })
             }
             Some("BlockRemoved") => {
@@ -306,15 +305,16 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                 let cache_namespace = cache_namespace.or_else(|| {
                     extra_keys_to_cache_namespace(extra_keys.as_deref(), lora_name.as_deref())
                 });
-                let extra_key_folds = unmapped_extra_key_folds(
-                    extra_keys.as_deref(),
+                let (mut raw_token_ids, lookahead_tokens) = normalize_token_ids(token_ids);
+                mark_first_raw_key_block(&mut raw_token_ids, block_size, extra_keys.as_deref());
+                let block_mm_infos = marker_infos(extra_keys.as_deref());
+                let vllm_extra_keys = decode_extra_keys(
+                    extra_keys,
                     block_hashes.len(),
                     lora_name.as_deref(),
                     cache_namespace.as_deref(),
+                    true,
                 );
-                let (mut raw_token_ids, lookahead_tokens) = normalize_token_ids(token_ids);
-                mark_first_raw_key_block(&mut raw_token_ids, block_size, extra_keys.as_deref());
-                let block_mm_infos = extra_keys_to_block_mm_infos(extra_keys);
 
                 Ok(RawKvEvent::BlockStored {
                     block_hashes,
@@ -335,7 +335,7 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                     // vLLM emits session_id in its named-map format. The
                     // positional layout has no session slot.
                     session_id: None,
-                    extra_key_folds,
+                    vllm_extra_keys,
                 })
             }
             "BlockRemoved" => {

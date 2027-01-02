@@ -157,11 +157,13 @@ impl ListenerIngestState {
         block_size: u32,
         engine_owned_mm_identity: bool,
         mm_request_cache_scope: bool,
+        universal_image_token_id: Option<u32>,
     ) -> Self {
         Self {
             normalizer: ZmqEventNormalizer::new(block_size)
                 .with_engine_owned_mm_identity(engine_owned_mm_identity)
-                .with_mm_request_cache_scope(mm_request_cache_scope),
+                .with_mm_request_cache_scope(mm_request_cache_scope)
+                .with_universal_image_token_id(universal_image_token_id),
             dedup: EventDedupFilter::new(),
         }
     }
@@ -739,7 +741,7 @@ mod tests {
         let mut listener = ListenerLoop::new(
             1,
             0,
-            Arc::new(Mutex::new(ListenerIngestState::new(4, false, false))),
+            Arc::new(Mutex::new(ListenerIngestState::new(4, false, false, None))),
             false,
             indexer.clone(),
             cancel.clone(),
@@ -775,7 +777,7 @@ mod tests {
         let listener = ListenerLoop::new(
             1,
             0,
-            Arc::new(Mutex::new(ListenerIngestState::new(4, false, false))),
+            Arc::new(Mutex::new(ListenerIngestState::new(4, false, false, None))),
             idempotent_stores,
             indexer,
             CancellationToken::new(),

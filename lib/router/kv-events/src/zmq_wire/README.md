@@ -78,7 +78,7 @@ vLLM's `extra_keys` lists, per block, what it hashed into the block besides
 the tokens. The router maps what a request can reproduce: the event's LoRA name,
 the cache namespace as a `dynamo-cache-salt:` tag in the first block, and marked
 multimodal hashes. Multimodal `(identifier, offset)` pairs and raw `bin` keys
-keep their own handling: native identifiers hash as their placeholder tokens,
+keep their own handling: by default native identifiers hash as their placeholder tokens,
 and a raw key excludes its block and the blocks after it. A list of integers
 from 0 to 255, or an empty list, decodes as a raw key.
 
@@ -96,6 +96,23 @@ hashes.
 
 Folded hashes exist only on the event side and are not part of the request
 hashing contract.
+
+### Universal image hashes
+
+A standalone indexer source can declare `universal_image_token_id` when the
+caller supplies ranges of image placeholders to vLLM. The indexer uses the
+[universal encoding](../../../kv-hashing/README.md) only for blocks where every
+image key pairs a bare 64-digit lowercase hex identity with a relative offset.
+Dynamo markers (16 hex digits and 48 zeros) keep their existing meaning.
+Unknown pairs, mixed keys and bare identifiers retain the default behavior.
+
+Each pair starts a distinct run at `max(0, offset)`, even for repeated images.
+The row at a slot is `slot - offset`. Stop at the next pair, the first token
+that differs from the placeholder, or the block boundary. Offsets must rise
+strictly, each pair must cover at least one placeholder, and each row must
+fit in a `u32`. The block folds if any check fails or the store uses lookahead.
+A negative start cannot reveal words before the placeholders in a previous
+block, so use this contract only when every slot represents an image row.
 
 ## Producer Notes
 

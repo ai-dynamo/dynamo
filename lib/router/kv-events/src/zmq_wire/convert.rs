@@ -15,8 +15,8 @@ use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use rustc_hash::FxHashSet;
 
-use super::extra_keys::fold_block_hash;
-use super::types::{BlockHashValue, Locality, RawKvEvent};
+use super::extra_keys::{ImageHash, fold_block_hash, universal_image_hash};
+use super::types::{BlockExtraKeys, BlockHashValue, Locality, RawKvEvent};
 
 /// Stores up to this many hashes are checked for a repeat in place.
 const PAIRWISE_DUPLICATE_CHECK_MAX: usize = 8;
@@ -53,6 +53,34 @@ pub fn convert_event(
     warning_count: &Arc<AtomicU32>,
     image_token_id: Option<u32>,
     video_token_id: Option<u32>,
+) -> Option<PlacementEvent> {
+    convert_event_with_media(
+        raw,
+        event_id,
+        kv_block_size,
+        worker,
+        warning_count,
+        MediaTokenIds {
+            image_token_id,
+            video_token_id,
+            universal_image_token_id: None,
+        },
+    )
+}
+
+pub(super) struct MediaTokenIds {
+    pub image_token_id: Option<u32>,
+    pub video_token_id: Option<u32>,
+    pub universal_image_token_id: Option<u32>,
+}
+
+pub(super) fn convert_event_with_media(
+    raw: RawKvEvent,
+    event_id: u64,
+    kv_block_size: u32,
+    worker: WorkerWithDpRank,
+    warning_count: &Arc<AtomicU32>,
+    media: MediaTokenIds,
 ) -> Option<PlacementEvent> {
     // Read the wire tier/locality facts up front, before any indexing work.
     let (medium, locality) = match &raw {
@@ -115,7 +143,7 @@ pub fn convert_event(
             locality: _,
             ownership: _,
             session_id,
-            extra_key_folds,
+            vllm_extra_keys,
         } => {
             let cache_namespace = request_cache_salt.unwrap_or(cache_namespace);
             // Reject self-referencing blocks: all block hashes (including parent) must be unique.
@@ -144,24 +172,23 @@ pub fn convert_event(
                 .into_iter()
                 .map(BlockHashValue::into_u64)
                 .collect();
-            let mut blocks = create_stored_blocks(
+            let blocks = stored_blocks(
                 kv_block_size,
                 &token_ids,
                 &num_block_tokens,
                 &block_hashes_u64,
-                lora_name.as_deref(),
-                cache_namespace.as_deref(),
                 warning_count,
-                block_mm_infos.as_deref(),
-                lookahead_tokens,
-                image_token_id,
-                video_token_id,
+                StoreOptions {
+                    hashing: BlockHashOptions {
+                        lora_name: lora_name.as_deref(),
+                        cache_namespace: cache_namespace.as_deref(),
+                        block_mm_infos: block_mm_infos.as_deref(),
+                        lookahead_tokens,
+                    },
+                    media,
+                    extra_keys: vllm_extra_keys.as_deref(),
+                },
             );
-            for (block, &fold) in blocks.iter_mut().zip(extra_key_folds.iter().flatten()) {
-                if fold {
-                    block.tokens_hash = fold_block_hash(block.tokens_hash, block.block_hash.0);
-                }
-            }
             let event = KvCacheEvent {
                 event_id,
                 data: KvCacheEventData::Stored(KvCacheStoreData {
@@ -430,23 +457,6 @@ pub fn create_stored_block_from_parts(
     token_ids: &[u32],
     options: StoredBlockOptions<'_>,
 ) -> KvCacheStoredBlockData {
-    let requires_exact_mm_mapping = options.video_token_id.is_some();
-    create_stored_block_from_parts_with_video_context(
-        kv_block_size,
-        block_hash,
-        token_ids,
-        options,
-        requires_exact_mm_mapping,
-    )
-}
-
-fn create_stored_block_from_parts_with_video_context(
-    kv_block_size: u32,
-    block_hash: u64,
-    token_ids: &[u32],
-    options: StoredBlockOptions<'_>,
-    requires_exact_mm_mapping: bool,
-) -> KvCacheStoredBlockData {
     let StoredBlockOptions {
         lora_name,
         cache_namespace,
@@ -464,7 +474,7 @@ fn create_stored_block_from_parts_with_video_context(
     // vLLM's native MM hash instead. SGLang events carry neither placeholder
     // ids nor mm_extra_info and are unchanged.
     let normalized_tokens = match mm_extra_info.as_ref() {
-        Some(info) if requires_exact_mm_mapping && !info.mm_objects.is_empty() => {
+        Some(info) if video_token_id.is_some() && !info.mm_objects.is_empty() => {
             let mm_hashes: Vec<u64> = info.mm_objects.iter().map(|o| o.mm_hash).collect();
             normalize_mm_placeholder_runs(token_ids, image_token_id, video_token_id, &mm_hashes)
                 .map(|(tokens, _)| tokens)
@@ -537,11 +547,52 @@ pub fn create_stored_blocks(
     image_token_id: Option<u32>,
     video_token_id: Option<u32>,
 ) -> Vec<KvCacheStoredBlockData> {
-    let mut blocks: Vec<KvCacheStoredBlockData> = Vec::new();
+    stored_blocks(
+        kv_block_size,
+        token_ids,
+        num_block_tokens,
+        block_hashes,
+        warning_count,
+        StoreOptions {
+            hashing: BlockHashOptions {
+                lora_name,
+                cache_namespace,
+                block_mm_infos,
+                lookahead_tokens,
+            },
+            media: MediaTokenIds {
+                image_token_id,
+                video_token_id,
+                universal_image_token_id: None,
+            },
+            extra_keys: None,
+        },
+    )
+}
 
+struct StoreOptions<'a> {
+    hashing: BlockHashOptions<'a>,
+    media: MediaTokenIds,
+    extra_keys: Option<&'a [BlockExtraKeys]>,
+}
+
+fn stored_blocks(
+    kv_block_size: u32,
+    token_ids: &[u32],
+    num_block_tokens: &[u64],
+    block_hashes: &[u64],
+    warning_count: &AtomicU32,
+    options: StoreOptions<'_>,
+) -> Vec<KvCacheStoredBlockData> {
+    let mut blocks = Vec::new();
     let mut token_offset: usize = 0;
-    let append = lookahead_tokens.unwrap_or(0) as usize;
-    let requires_exact_mm_mapping = video_token_id.is_some();
+    let append = options.hashing.lookahead();
+    let BlockHashOptions {
+        block_mm_infos,
+        cache_namespace,
+        lora_name,
+        lookahead_tokens,
+    } = options.hashing;
 
     for (block_idx, (num_tokens_it, block_hash_it)) in
         num_block_tokens.iter().zip(block_hashes.iter()).enumerate()
@@ -573,21 +624,48 @@ pub fn create_stored_blocks(
         let mm_extra_info = block_mm_infos
             .and_then(|infos| infos.get(block_idx))
             .and_then(|opt| opt.clone());
-
-        blocks.push(create_stored_block_from_parts_with_video_context(
-            kv_block_size,
-            *block_hash_it,
-            tokens,
-            StoredBlockOptions {
-                lora_name,
-                cache_namespace,
-                mm_extra_info,
-                lookahead_tokens,
-                image_token_id,
-                video_token_id,
+        let keys = options.extra_keys.and_then(|all| all.get(block_idx));
+        let image_hash = match (keys, options.media.universal_image_token_id) {
+            (Some(BlockExtraKeys::Fold), _) => ImageHash::Fold,
+            // A Dynamo marker keeps the entire block on the legacy path.
+            (Some(BlockExtraKeys::ImagePairs(pairs)), Some(placeholder))
+                if mm_extra_info.is_none() =>
+            {
+                universal_image_hash(
+                    pairs,
+                    tokens,
+                    placeholder,
+                    append,
+                    cache_namespace,
+                    lora_name,
+                )
+            }
+            _ => ImageHash::Legacy,
+        };
+        let mut block = match image_hash {
+            ImageHash::Universal(tokens_hash) => KvCacheStoredBlockData {
+                block_hash: ExternalSequenceBlockHash(*block_hash_it),
+                tokens_hash,
+                mm_extra_info: None,
             },
-            requires_exact_mm_mapping,
-        ));
+            ImageHash::Legacy | ImageHash::Fold => create_stored_block_from_parts(
+                kv_block_size,
+                *block_hash_it,
+                tokens,
+                StoredBlockOptions {
+                    lora_name,
+                    cache_namespace,
+                    mm_extra_info,
+                    lookahead_tokens,
+                    image_token_id: options.media.image_token_id,
+                    video_token_id: options.media.video_token_id,
+                },
+            ),
+        };
+        if matches!(image_hash, ImageHash::Fold) {
+            block.tokens_hash = fold_block_hash(block.tokens_hash, block.block_hash.0);
+        }
+        blocks.push(block);
         token_offset += *num_tokens_it as usize;
     }
 

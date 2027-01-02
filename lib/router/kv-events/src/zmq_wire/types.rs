@@ -149,11 +149,9 @@ pub enum RawKvEvent {
         /// Session that triggered this store or reuse report.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
-        /// Per block, aligned with `block_hashes`: whether its `extra_keys` hold a key a
-        /// request cannot reproduce, which folds its hash. Derived while decoding, never
-        /// on the wire.
+        /// Aligned with `block_hashes`. Derived while decoding, never on the wire.
         #[serde(skip)]
-        extra_key_folds: Option<Vec<bool>>,
+        vllm_extra_keys: Option<Vec<BlockExtraKeys>>,
     },
     BlockRemoved {
         block_hashes: Vec<BlockHashValue>,
@@ -175,6 +173,15 @@ pub enum RawKvEvent {
         ownership: Option<String>,
     },
     Ignored,
+}
+
+/// How the extra keys affect this block. Only the listener knows whether
+/// unmarked image pairs should contribute their identities and offsets.
+#[derive(Debug, Clone)]
+pub enum BlockExtraKeys {
+    Legacy,
+    Fold,
+    ImagePairs(Vec<ExtraKeyItem>),
 }
 
 impl RawKvEvent {
