@@ -7,7 +7,6 @@
 # `in` can be:
 # - "http": OpenAI compliant HTTP server
 # - "text": Interactive text chat
-# - "batch:<file.jsonl>": Run all the prompts in the JSONL file, write out to a jsonl in current dir.
 # - "stdin": Allows you to pipe something in: `echo prompt | python cli.py in=stdin out=...`
 # - "dyn://name": Connect to nats/etcd and listen for requests from frontend.
 #
@@ -37,7 +36,6 @@ from dynamo.runtime import DistributedRuntime
 def parse_args():
     in_mode = "text"
     out_mode = "echo"
-    batch_file = None  # Specific to in_mode="batch"
 
     # List to hold arguments that argparse will process (flags and model path)
     argparse_args = []
@@ -47,12 +45,7 @@ def parse_args():
     # and collect remaining arguments for argparse.
     for arg in sys.argv[1:]:
         if arg.startswith("in="):
-            in_val = arg[len("in=") :]
-            if in_val.startswith("batch:"):
-                in_mode = "batch"
-                batch_file = in_val[len("batch:") :]
-            else:
-                in_mode = in_val
+            in_mode = arg[len("in=") :]
         elif arg.startswith("out="):
             out_mode = arg[len("out=") :]
         else:
@@ -99,10 +92,6 @@ def parse_args():
 
     # --- Step 3: Post-parsing Validation and Final Assignment ---
 
-    # Validate 'batch' mode requires a file path
-    if in_mode == "batch" and not batch_file:
-        parser.error("Batch mode requires a file path: in=batch:FILE")
-
     # Validate model path requirement based on 'out_mode'
     if out_mode != "dyn" and flags.model is None:
         parser.error("Model path is required unless out=dyn.")
@@ -111,7 +100,6 @@ def parse_args():
     parsed_args = {
         "in_mode": in_mode,
         "out_mode": out_mode,
-        "batch_file": batch_file,  # Will be None if in_mode is not "batch"
         "model_path": flags.model,
         "flags": flags,
     }
