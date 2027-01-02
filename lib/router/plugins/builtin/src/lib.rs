@@ -12,6 +12,7 @@
 mod default;
 mod duru;
 mod output_length;
+mod prefill_buckets;
 pub mod router_modes;
 mod sita;
 mod sticky_min_load;
@@ -54,6 +55,7 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
     sticky_min_load::register(registry)?;
     sita::register(registry)?;
     two_tier_cost_fn::register(registry)?;
+    prefill_buckets::register(registry)?;
     thunderagent::register(registry)?;
     duru::register(registry)?;
     output_length::register(registry)?;

@@ -44,6 +44,11 @@ pub trait CandidateRowSource {
     /// A rank's load after the actor's bookings, for prepared rows whose load was not
     /// filled or no longer holds.
     fn load(&self, worker: WorkerWithDpRank) -> WorkerLoadInput;
+
+    /// Compatible ranks for a picker declaring the experimental Prefill input.
+    fn prefill_ranks(&self) -> crate::experimental::prefill_ranks::PrefillRanks<'_> {
+        Default::default()
+    }
 }
 
 /// Receives each rank of a [`CandidateRowSource`] walk. The method is generic over the
@@ -773,7 +778,10 @@ impl ComposedPolicyState {
                 .copied()
                 .unwrap_or_else(|| source.load(candidates[row].worker).active_requests() as u64)
         };
-        let picker_input = WorkerInputView::materialized(
+        let prefill_ranks = picker_inputs
+            .contains(WorkerInputs::PREFILL_RANKS)
+            .then(|| source.prefill_ranks());
+        let mut picker_input = WorkerInputView::materialized(
             candidates,
             picker_inputs
                 .contains(WorkerInputs::CACHE)
@@ -793,6 +801,7 @@ impl ComposedPolicyState {
                 .then_some(cache_snapshot.resident_blocks)
                 .flatten(),
         );
+        picker_input.prefill_ranks = prefill_ranks.as_ref();
         let picker_input = picker_input.with_decode_progress(
             picker_inputs
                 .contains(WorkerInputs::DECODE_PROGRESS)
