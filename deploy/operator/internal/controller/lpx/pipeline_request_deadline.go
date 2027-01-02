@@ -40,7 +40,7 @@ func pipelineRequestDeadlines(requests map[string]*lpxv1alpha1.LPUPipelineReques
 			continue
 		}
 
-		// Desired requests awaiting publication have neither timestamp yet.
+		// Wait for a scheduling start or creation timestamp.
 		started := pipelineRequestSchedulingStartedAt(request)
 		if started.IsZero() {
 			continue

@@ -5,6 +5,7 @@ package lpx
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"strings"
 	"sync"
@@ -117,7 +118,10 @@ func (q *downloadQueue) process(ctx context.Context, key string) {
 
 func (q *downloadQueue) warn(owner *v1beta1.DynamoGraphDeployment, key string, job *download) {
 	cause := strings.ReplaceAll(job.err.Error(), key, "this download")
-	key = truncateMessage(key, 512)
+	if len(key) > 512 {
+		digest := sha256.Sum256([]byte(key))
+		key = fmt.Sprintf("%s#%x", truncateMessage(key, 495), digest[:8])
+	}
 	reason := "ModelDownloadFailed"
 	var note, action string
 	if job.failures == maxDownloadAttempts {
