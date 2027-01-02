@@ -155,6 +155,68 @@ Markdown for the second panel.
 </SharingMethodPicker>
 ```
 
+### SlimeRLLoop
+
+On the Slime Integration overview only. It takes no props and renders its own
+styles from `SlimeRLLoopStyles.tsx`. It lists the integration's parts, then
+steps from the two-box RL loop to Slime with Dynamo, using the layout that
+`SlimeIntegrationMap` uses for the tutorial.
+
+```mdx
+import { SlimeRLLoop } from "@/components/SlimeRLLoop";
+
+<SlimeRLLoop />
+```
+
+### SlimeClusterMap
+
+On the Slime Integration overview only. It takes no props and renders its own
+styles from `SlimeClusterMapStyles.tsx`. It is the overview's system diagram,
+laid out like the system-design diagram from the Slime docs review: the two
+operators on top, KubeRay's Ray cluster on the left, Dynamo's inference Pods
+on the right, and the shared volume below, each box colored by its owner,
+with the rollout, engine-control, and weight paths drawn between them. Two
+buttons, DynamoGraphDeployment and RayJob, each blur the parts that object
+doesn't involve and play what happens after you apply it, step by step, with
+packets moving along the arrows and Pods appearing when their step creates
+them. Its Pods and paths follow the Slime tutorial pages.
+
+```mdx
+import { SlimeClusterMap } from "@/components/SlimeClusterMap";
+
+<SlimeClusterMap />
+```
+
+### SlimeIntegrationMap
+
+On the Slime Integration overview only. It takes no props and renders its own
+styles from `SlimeIntegrationMapStyles.tsx`. Its numbers follow the Slime
+tutorial pages, so update the component when the tutorial's run changes. It
+shows KV-aware routing, which the tutorial's DynamoGraphDeployment doesn't turn
+on, so the page says so next to it.
+
+```mdx
+import { SlimeIntegrationMap } from "@/components/SlimeIntegrationMap";
+
+<SlimeIntegrationMap />
+```
+
+### SlimeRoutingChart
+
+On the Slime Serve Inference page only, under Routing. It takes no props and
+renders its own styles from `SlimeRoutingChartStyles.tsx`. Two column charts
+compare KV-aware routing with round-robin over the 10 steps of two runs of
+Slime's ReTool example: the prompt tokens that the engines computed, and each
+rollout's time. Hovering or focusing a step shows both values, and a
+collapsed table lists every value. The page's `<llms-only>` table repeats the
+numbers, so change both together.
+
+```mdx
+import { SlimeRoutingChart } from "@/components/SlimeRoutingChart";
+
+<SlimeRoutingChart />
+```
+
 ## Generated Modules
 
 `nightly-selector-data.generated.ts` is gitignored and rebuilt by the docs

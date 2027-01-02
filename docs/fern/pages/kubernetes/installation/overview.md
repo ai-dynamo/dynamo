@@ -16,6 +16,7 @@ This section installs the Dynamo Platform on a Kubernetes cluster that already h
 | [Install Dynamo](install-dynamo.md) | Install accelerator support and the Dynamo Platform with Helm. Start here. |
 | [Install with AICR](install-with-aicr.md) | Install the Dynamo Platform and its dependencies as one NVIDIA AI Cluster Runtime bundle, instead of Install Dynamo. |
 | [Multinode Orchestration](multinode-orchestration.md) | Install Grove or LeaderWorkerSet so one worker can span several nodes. |
+| [Install KubeRay](install-kuberay.mdx) | Install the KubeRay operator to run reinforcement learning trainers, such as Slime's, on Ray next to Dynamo. |
 | [Gateway API Inference Extension](gateway-api-routing.mdx) | Install Gateway API and the Inference Extension to route through Dynamo's endpoint picker. |
 | [Operator TLS](tls.md) | Configure TLS once at the platform level and inject it into every deployment. |
 | [Install the Observability Stack](observability.md) | Install Prometheus, Grafana, and the log and trace backends that collect Dynamo's signals. |
