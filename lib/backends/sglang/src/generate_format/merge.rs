@@ -337,6 +337,16 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
                     // The canonical replay rebases these on a retry.
                     (limits.max_tokens, limits.min_tokens) = continuation.budgets();
                 }
+                // Admission runs even when the frontend never retries: the
+                // canonical budgets above come from it, preferred values
+                // included. Only the migration state below is skipped.
+                let continuation = continuation.and_then(|continuation| {
+                    if worker.can_migrate {
+                        Ok(continuation)
+                    } else {
+                        Err("the frontend's migration limit is 0".to_string())
+                    }
+                });
                 let request = PreprocessedRequest::builder()
                     .model(worker.model.to_string())
                     .token_ids(input_ids)

@@ -454,6 +454,43 @@ fn migration_refreshes_prefill_annotations() {
     }
 }
 
+/// When the frontend never retries, an eligible request builds no migration
+/// state but keeps the canonical budget admission computes.
+#[test]
+fn requests_build_no_migration_state_when_the_frontend_never_retries() {
+    use dynamo_frontend_protocols::response_merge::{
+        PREFILL_OUTPUT_ANNOTATION, PREFILL_OUTPUT_FIRST_ANNOTATION,
+    };
+    let info = json!({
+        "skip_tokenizer_init": true,
+        "combined_token_limit": 64,
+        "preferred_sampling_params": {"max_new_tokens": 9},
+    });
+    // Unary, and prefill's prompt logprobs must come first under migration.
+    let body = json!({"input_ids": [1, 2], "return_logprob": true, "logprob_start_len": 0});
+    let bind = |can_migrate| {
+        let worker = Worker {
+            can_migrate,
+            ..crate::generate_format::testkit::worker_with(&info)
+        };
+        bind_native_to(&body, &worker).unwrap()
+    };
+    let (migratable, fixed) = (bind(true), bind(false));
+    migratable.exchange.migration().unwrap();
+    assert_eq!(
+        fixed.exchange.migration().unwrap_err(),
+        "the frontend's migration limit is 0"
+    );
+    assert_eq!(
+        migratable.request.annotations,
+        [PREFILL_OUTPUT_ANNOTATION, PREFILL_OUTPUT_FIRST_ANNOTATION]
+    );
+    assert_eq!(fixed.request.annotations, [PREFILL_OUTPUT_ANNOTATION]);
+    assert_eq!(fixed.request.stop_conditions.max_tokens, Some(9));
+    let stop = |bound: &Bound| serde_json::to_value(&bound.request.stop_conditions).unwrap();
+    assert_eq!(stop(&fixed), stop(&migratable));
+}
+
 /// A request whose media goes to an encoder still migrates: the retry keeps
 /// the media on the request, for the encode hop, and off SGLang's body.
 #[test]
