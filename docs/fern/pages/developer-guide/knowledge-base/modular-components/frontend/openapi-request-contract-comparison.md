@@ -53,10 +53,26 @@ instructions in the framework's recipe.
 Use `generate-frontend-openapi` as the default Dynamo source. It builds the frontend router
 without a listener and writes `docs/frontends/openapi.json`; no model, GPU, or deployment is
 required. File export includes all standard endpoints and optional chat dispatch events.
-The production HTTP export includes only registered endpoints and enabled dispatch events.
-A file captured from that endpoint is a valid input, but its configured scope may omit
-variants. Record that scope; comparison cannot recover missing variants or establish that
-the input covers the full contract. Capturing a schema does not test inference.
+Use the raw export as a full-contract snapshot. To generate typed clients, follow the
+[composition step](https://github.com/ai-dynamo/dynamo/blob/main/scripts/protocol_compatibility/README.md#composition)
+to fill schema placeholders, then use the resulting `openapi.composed.json`.
+
+The production `/openapi.json` includes system and extension routes, currently enabled inference
+endpoint families, and enabled dispatch events. Its scope follows startup configuration and
+worker discovery, so a startup capture can omit inference operations. Responses use
+`Cache-Control: no-store` to prevent reuse of an outdated document. The frontend retains component
+definitions unchanged when it hides operations. Their presence does not establish endpoint or
+model support.
+
+Use a live capture with `assess` only if it includes both required POST request schemas:
+`/v1/chat/completions` and `/v1/completions`. Composition fills schema definitions, not missing
+routes. If either operation is absent, use the offline exporter with the default route paths.
+Before running `generate-frontend-openapi` for `assess`, unset `DYN_HTTP_SVC_CHAT_PATH` and
+`DYN_HTTP_SVC_CMP_PATH`. The exporter inherits these overrides, so leaving them set can
+omit the default paths from the export too.
+
+Record the scope of any live capture. Endpoint visibility does not establish model readiness
+or request compatibility, and capturing a schema does not test inference.
 
 Dynamo's pinned `async-openai` 0.42.1 dependency lacks the annotations needed to generate
 complete schemas. The tool fills missing definitions from a checksum-pinned OpenAI

@@ -33,10 +33,12 @@
 //! 1. View the raw OpenAPI spec: `curl http://localhost:8000/openapi.json`
 //! 2. Access Swagger UI: Open `http://localhost:8000/docs` in a web browser
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{Router, body::Bytes, http::StatusCode, response::IntoResponse};
 use dynamo_decisions::protocols::{openai as decisions_oai, systemone as decisions_jev};
+use dynamo_model_card::endpoint_type::EndpointType;
+use parking_lot::Mutex;
 use tokio::sync::OnceCell;
 use utoipa::openapi::{PathItem, Paths, RefOr};
 use utoipa::{OpenApi, ToSchema};
@@ -886,10 +888,49 @@ pub fn openapi_router(
     route_docs: Vec<RouteDoc>,
     options: OpenApiOptions,
 ) -> (Vec<RouteDoc>, Router) {
+    openapi_router_with_visibility(route_docs, options, None)
+}
+
+/// Group operations once so each document reads an endpoint-family flag exactly once.
+pub(super) struct RouteVisibility {
+    groups: Vec<(EndpointType, Vec<RouteDoc>)>,
+    is_enabled: Arc<dyn Fn(EndpointType) -> bool + Send + Sync>,
+}
+
+impl RouteVisibility {
+    pub(super) fn new(
+        routes: Vec<(EndpointType, RouteDoc)>,
+        is_enabled: impl Fn(EndpointType) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for (endpoint, route) in routes {
+            groups.entry(endpoint).or_default().push(route);
+        }
+        Self {
+            groups: groups.into_iter().collect(),
+            is_enabled: Arc::new(is_enabled),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<bool> {
+        self.groups
+            .iter()
+            .map(|(endpoint, _)| (self.is_enabled)(*endpoint))
+            .collect()
+    }
+}
+
+pub(super) fn openapi_router_with_visibility(
+    route_docs: Vec<RouteDoc>,
+    options: OpenApiOptions,
+    is_visible: Option<RouteVisibility>,
+) -> (Vec<RouteDoc>, Router) {
     let document = Arc::new(CachedOpenApi {
         routes: route_docs,
         options,
         bytes: OnceCell::new(),
+        is_visible,
+        projection: Mutex::new(None),
     });
     let router = documentation_router(document);
 
@@ -906,9 +947,76 @@ struct CachedOpenApi {
     routes: Vec<RouteDoc>,
     options: OpenApiOptions,
     bytes: OnceCell<Result<Bytes, String>>,
+    is_visible: Option<RouteVisibility>,
+    /// Only retain the last projection; discovery churn must not grow the cache.
+    projection: Mutex<Option<(Vec<bool>, Bytes)>>,
 }
 
 impl CachedOpenApi {
+    async fn visible_bytes(self: &Arc<Self>) -> Result<Bytes, String> {
+        let bytes = self.bytes().await?;
+        let Some(is_visible) = &self.is_visible else {
+            return Ok(bytes);
+        };
+        // This same per-family snapshot selects both the cache entry and its operations.
+        // It is not an atomic snapshot across independent endpoint families.
+        let snapshot = is_visible.snapshot();
+        if snapshot.iter().all(|enabled| *enabled) {
+            return Ok(bytes);
+        }
+        if let Some((cached_snapshot, cached_bytes)) = self.projection.lock().as_ref()
+            && *cached_snapshot == snapshot
+        {
+            return Ok(cached_bytes.clone());
+        }
+        let disabled = is_visible
+            .groups
+            .iter()
+            .zip(&snapshot)
+            .filter(|(_, enabled)| !**enabled)
+            .flat_map(|((_, routes), _)| routes);
+
+        // Project the cached native JSON, not Utoipa's model, to retain OpenAPI 3.2 fields.
+        let mut spec: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+            tracing::error!(%error, "OpenAPI visibility projection could not parse cached schema");
+            error.to_string()
+        })?;
+        if let Some(paths) = spec
+            .get_mut("paths")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for route in disabled {
+                if let Some(item) = paths
+                    .get_mut(route.path())
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    item.remove(&route.method().as_str().to_ascii_lowercase());
+                    let has_operation = item.iter().any(|(key, value)| match key.as_str() {
+                        "get" | "post" | "put" | "delete" | "patch" | "head" | "options"
+                        | "trace" | "query" => true,
+                        "additionalOperations" => value
+                            .as_object()
+                            .is_some_and(|operations| !operations.is_empty()),
+                        _ => false,
+                    });
+                    if !has_operation {
+                        paths.remove(route.path());
+                    }
+                }
+            }
+        }
+        let projected = serde_json::to_vec(&spec)
+            .map(Bytes::from)
+            .map_err(|error| {
+                tracing::error!(%error, "OpenAPI visibility projection could not serialize schema");
+                error.to_string()
+            })?;
+        // JSON work stays outside the lock. Concurrent misses may duplicate work, but
+        // each response and cache entry still belongs to its own exact snapshot.
+        *self.projection.lock() = Some((snapshot, projected.clone()));
+        Ok(projected)
+    }
+
     /// Return shared serialized bytes, generating on an 8 MiB thread on first access.
     /// Await its channel without parking a blocking-pool thread. Cache generation
     /// failures, but allow later requests to retry after a thread-launch failure.
@@ -972,11 +1080,11 @@ fn documentation_router(document: Arc<CachedOpenApi>) -> Router {
         .merge(SwaggerUi::new("/docs").config(Config::new(["/openapi.json"])))
 }
 
-/// Serve cached JSON bytes, or a generic 500 when generation failed; never expose diagnostics.
+/// Serve currently visible operations, or a generic 500; never expose diagnostics.
 async fn serve_openapi(
     axum::extract::State(document): axum::extract::State<Arc<CachedOpenApi>>,
 ) -> axum::response::Response {
-    match document.bytes().await {
+    let response = match document.visible_bytes().await {
         Ok(bytes) => (
             [(axum::http::header::CONTENT_TYPE, "application/json")],
             bytes,
@@ -987,7 +1095,8 @@ async fn serve_openapi(
             "OpenAPI documentation unavailable",
         )
             .into_response(),
-    }
+    };
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
 }
 
 #[cfg(test)]
@@ -1121,6 +1230,8 @@ mod tests {
                     ..Default::default()
                 },
                 bytes: OnceCell::new(),
+                is_visible: None,
+                projection: Mutex::new(None),
             });
             let router = documentation_router(document.clone());
             assert!(
@@ -1135,6 +1246,7 @@ mod tests {
             let first = first.unwrap();
             assert_eq!(first.status(), StatusCode::OK);
             assert_eq!(first.headers()["content-type"], "application/json");
+            assert_eq!(first.headers()["cache-control"], "no-store");
             let first = first.bytes().await.unwrap();
             assert_eq!(first, second.unwrap().bytes().await.unwrap());
             assert_eq!(&first, document.bytes.get().unwrap().as_ref().unwrap());
@@ -1164,6 +1276,239 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn openapi_projection_removes_metadata_only_paths() {
+        let full = serde_json::json!({
+            "openapi": "3.2.0",
+            "paths": {
+                "/disabled": {"summary": "Disabled", "parameters": [], "post": {}},
+                "/shared": {"summary": "Shared", "get": {}, "post": {}},
+                "/query": {"query": {}, "post": {}},
+                "/custom": {"additionalOperations": {"CUSTOM": {}}, "post": {}}
+            },
+            "components": {"schemas": {"Retained": {"type": "string"}}}
+        });
+        let document = Arc::new(CachedOpenApi {
+            routes: ["/disabled", "/shared", "/query", "/custom"]
+                .into_iter()
+                .map(|path| RouteDoc::new(axum::http::Method::POST, path))
+                .collect(),
+            options: OpenApiOptions::default(),
+            bytes: OnceCell::new_with(Some(Ok(Bytes::from(serde_json::to_vec(&full).unwrap())))),
+            is_visible: Some(RouteVisibility::new(
+                ["/disabled", "/shared", "/query", "/custom"]
+                    .into_iter()
+                    .map(|path| {
+                        (
+                            EndpointType::Chat,
+                            RouteDoc::new(axum::http::Method::POST, path),
+                        )
+                    })
+                    .collect(),
+                |_| false,
+            )),
+            projection: Mutex::new(None),
+        });
+        let projected: serde_json::Value =
+            serde_json::from_slice(&document.visible_bytes().await.unwrap()).unwrap();
+        assert!(projected["paths"].get("/disabled").is_none());
+        assert_eq!(projected["paths"]["/shared"]["summary"], "Shared");
+        assert!(projected["paths"]["/shared"]["get"].is_object());
+        assert!(projected["paths"]["/query"]["query"].is_object());
+        assert!(projected["paths"]["/custom"]["additionalOperations"]["CUSTOM"].is_object());
+        for path in ["/shared", "/query", "/custom"] {
+            assert!(projected["paths"][path].get("post").is_none());
+        }
+        assert_eq!(projected["components"], full["components"]);
+    }
+
+    /// Even a flag that flips on every read must produce a consistent family per document.
+    #[tokio::test]
+    async fn openapi_http_reads_each_family_once_per_document() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let flag_reads = reads.clone();
+        let routes = vec![
+            (
+                EndpointType::Videos,
+                RouteDoc::new(axum::http::Method::POST, "/v1/videos"),
+            ),
+            (
+                EndpointType::Videos,
+                RouteDoc::new(axum::http::Method::GET, "/v1/videos/stream"),
+            ),
+        ];
+        let full = serde_json::json!({
+            "openapi": "3.2.0",
+            "paths": {
+                "/v1/videos": {"post": {}},
+                "/v1/videos/stream": {"get": {}}
+            }
+        });
+        let document = Arc::new(CachedOpenApi {
+            routes: routes.iter().map(|(_, route)| route.clone()).collect(),
+            options: OpenApiOptions::default(),
+            bytes: OnceCell::new_with(Some(Ok(Bytes::from(serde_json::to_vec(&full).unwrap())))),
+            is_visible: Some(RouteVisibility::new(routes, move |_| {
+                flag_reads.fetch_add(1, Ordering::Relaxed).is_multiple_of(2)
+            })),
+            projection: Mutex::new(None),
+        });
+        let router = documentation_router(document);
+        for request in 0..4 {
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::get("/openapi.json")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let spec: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let enabled = request % 2 == 0;
+            assert_eq!(spec["paths"]["/v1/videos"].get("post").is_some(), enabled);
+            assert_eq!(
+                spec["paths"]["/v1/videos/stream"].get("get").is_some(),
+                enabled
+            );
+            assert_eq!(reads.load(Ordering::Relaxed), request + 1);
+        }
+    }
+
+    /// Cache the exact snapshot, not the number of enabled families, and bound storage.
+    #[tokio::test]
+    async fn openapi_projection_cache_reuses_and_invalidates_bytes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let chat = Arc::new(AtomicBool::new(false));
+        let videos = Arc::new(AtomicBool::new(true));
+        let chat_flag = chat.clone();
+        let video_flag = videos.clone();
+        let routes = vec![
+            (
+                EndpointType::Chat,
+                RouteDoc::new(axum::http::Method::POST, "/chat"),
+            ),
+            (
+                EndpointType::Videos,
+                RouteDoc::new(axum::http::Method::POST, "/videos"),
+            ),
+        ];
+        let full = Bytes::from_static(br#"{"openapi":"3.2.0","paths":{"/chat":{"post":{}},"/videos":{"post":{}},"/health":{"get":{}}}}"#);
+        let document = Arc::new(CachedOpenApi {
+            routes: routes.iter().map(|(_, route)| route.clone()).collect(),
+            options: OpenApiOptions::default(),
+            bytes: OnceCell::new_with(Some(Ok(full.clone()))),
+            is_visible: Some(RouteVisibility::new(
+                routes,
+                move |endpoint| match endpoint {
+                    EndpointType::Chat => chat_flag.load(Ordering::Relaxed),
+                    EndpointType::Videos => video_flag.load(Ordering::Relaxed),
+                    _ => panic!("unexpected endpoint family"),
+                },
+            )),
+            projection: Mutex::new(None),
+        });
+        let first = document.visible_bytes().await.unwrap();
+        assert_eq!(
+            first.as_ptr(),
+            document.visible_bytes().await.unwrap().as_ptr()
+        );
+        let spec: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert!(spec["paths"].get("/chat").is_none());
+        assert!(spec["paths"]["/videos"]["post"].is_object());
+
+        // Same number of enabled families, but a different projection.
+        chat.store(true, Ordering::Relaxed);
+        videos.store(false, Ordering::Relaxed);
+        let second = document.visible_bytes().await.unwrap();
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        assert_eq!(
+            second.as_ptr(),
+            document.visible_bytes().await.unwrap().as_ptr()
+        );
+        let spec: serde_json::Value = serde_json::from_slice(&second).unwrap();
+        assert!(spec["paths"]["/chat"]["post"].is_object());
+        assert!(spec["paths"].get("/videos").is_none());
+        assert!(spec["paths"]["/health"]["get"].is_object());
+
+        // All-visible responses share the original bytes, never a stale projection.
+        videos.store(true, Ordering::Relaxed);
+        assert_eq!(
+            full.as_ptr(),
+            document.visible_bytes().await.unwrap().as_ptr()
+        );
+        chat.store(false, Ordering::Relaxed);
+        let restored = document.visible_bytes().await.unwrap();
+        assert_eq!(restored, first);
+        assert_ne!(
+            restored.as_ptr(),
+            first.as_ptr(),
+            "only the last projection is retained"
+        );
+        assert_eq!(
+            restored.as_ptr(),
+            document.visible_bytes().await.unwrap().as_ptr()
+        );
+    }
+
+    #[tokio::test]
+    async fn openapi_projection_failure_logs_without_exposing_schema() {
+        use std::io::{Read, Seek, SeekFrom};
+        use tower::ServiceExt;
+        use tracing::instrument::WithSubscriber;
+
+        let document = Arc::new(CachedOpenApi {
+            routes: vec![RouteDoc::new(axum::http::Method::POST, "/chat")],
+            options: OpenApiOptions::default(),
+            bytes: OnceCell::new_with(Some(Ok(Bytes::from_static(b"{PRIVATE_SCHEMA_DIAGNOSTIC")))),
+            is_visible: Some(RouteVisibility::new(
+                vec![(
+                    EndpointType::Chat,
+                    RouteDoc::new(axum::http::Method::POST, "/chat"),
+                )],
+                |_| false,
+            )),
+            projection: Mutex::new(None),
+        });
+        let mut capture = tempfile::tempfile().unwrap();
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::ERROR)
+            .with_writer(capture.try_clone().unwrap())
+            .finish();
+        let response = documentation_router(document)
+            .oneshot(
+                axum::http::Request::get("/openapi.json")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, "OpenAPI documentation unavailable");
+        capture.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        capture.read_to_string(&mut logs).unwrap();
+        assert!(logs.contains("OpenAPI visibility projection could not parse cached schema"));
+        assert!(logs.contains("error="));
+        assert!(!logs.contains("PRIVATE_SCHEMA_DIAGNOSTIC"));
+    }
+
     /// A failed launch must leave the document retryable, then reuse the successful bytes.
     #[tokio::test]
     async fn openapi_thread_launch_failure_is_retryable() {
@@ -1171,6 +1516,8 @@ mod tests {
             routes: vec![],
             options: OpenApiOptions::default(),
             bytes: OnceCell::new(),
+            is_visible: None,
+            projection: Mutex::new(None),
         });
         let failed = document
             .bytes_with_spawn(|_| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)))
@@ -1215,6 +1562,8 @@ mod tests {
             routes: vec![],
             options: OpenApiOptions::default(),
             bytes: OnceCell::new(),
+            is_visible: None,
+            projection: Mutex::new(None),
         });
         let error = document
             .bytes_with_spawn(|task| {
@@ -1240,6 +1589,8 @@ mod tests {
             routes: vec![],
             options: OpenApiOptions::default(),
             bytes: OnceCell::new_with(Some(Err("internal schema invariant diagnostic".into()))),
+            is_visible: None,
+            projection: Mutex::new(None),
         });
         let router = documentation_router(document.clone())
             .route("/inference", axum::routing::get(|| async { "available" }));
@@ -1254,6 +1605,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(response.headers()["cache-control"], "no-store");
             assert_eq!(
                 response.text().await.unwrap(),
                 "OpenAPI documentation unavailable"
