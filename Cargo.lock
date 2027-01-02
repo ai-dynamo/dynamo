@@ -2622,6 +2622,7 @@ dependencies = [
  "dynamo-worker-selection",
  "futures",
  "libc",
+ "lru",
  "parking_lot",
  "prometheus",
  "rand 0.9.4",
