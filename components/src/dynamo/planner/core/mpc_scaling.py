@@ -24,8 +24,8 @@ a saving, under an 80th-percentile forecast, that has paid for the GPU time a
 removed worker holds while its requests finish.
 
 Disaggregated serving searches feasible prefill/decode pairs, accounts for
-KV transfer, and uses the slower pool as the throughput limit. See docs/mpc.md
-for the model equations and configuration.
+KV transfer, and uses the slower pool as the throughput limit. See
+gyms/planner-gym/docs/mpc.md for the model equations and configuration.
 """
 
 from __future__ import annotations
@@ -34,24 +34,19 @@ import abc
 import logging
 import math
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
-from autoscaling_arena.adapters._regression_bootstrap import _NoopRegressionBootstrap
-from autoscaling_arena.adapters.aggregation import (
+from dynamo.planner.core.fleet_signals import (
     aggregate_queue_depth,
     current_replica_target,
 )
-from autoscaling_arena.adapters.outcome_feedback import (
+from dynamo.planner.core.outcome_feedback import (
+    COMPLETION_FEEDBACK_INTERVAL_S,
     FadingShare,
     GoodnessCurve,
     OutcomeFeedback,
 )
-from autoscaling_arena.policy_contracts import (
-    FEEDBACK_TELEMETRY_INTERVAL_S,
-    POLICY_CONTRACTS,
-)
-
 from dynamo.planner.core.types import (
     PlannerEffects,
     ScalingDecision,
@@ -549,7 +544,7 @@ class AISCapacityModel(CapacityModel):
     """Capacity model over Dynamo's AIS (AISimulate) prefill and decode estimators.
 
     ``config`` is the canonical AIS performance-model identity of the engine
-    whose TTFT the plan predicts (the same mapping Match Config renders into
+    whose TTFT the plan predicts (the same mapping the Planner Gym renders into
     the engine's ``ais_perf_config``: model, system, backend, backend_version,
     tp, moe sizes, attention_dp, worker_type, estimation_mode, fallback_policy).
     ``decode_config`` supplies the deployed decode identity in disaggregated
@@ -582,8 +577,8 @@ class AISCapacityModel(CapacityModel):
             prefill_max_batched_tokens=prefill_max_batched_tokens,
         )
         self.fallbacks = 0  # AIS points the roofline model had to cover
-        self._session = None
-        self._decode_session = None
+        self._session: Any = None
+        self._decode_session: Any = None
         self._prefill_cache: dict[int, float] = {}
         self._decode_cache: dict[tuple[int, int, int], float] = {}
 
@@ -790,12 +785,11 @@ class _PoolBook:
         return out
 
 
-class MPCAutoscaler(_NoopRegressionBootstrap):
+class MPCAutoscaler:
     """MPC over a capacity model with pending replicas and guarded scale-down."""
 
     consumes_replay_telemetry = True
-    telemetry_interval_s = FEEDBACK_TELEMETRY_INTERVAL_S
-    policy_contract = POLICY_CONTRACTS["mpc"]
+    telemetry_interval_s = COMPLETION_FEEDBACK_INTERVAL_S
 
     def __init__(
         self,
@@ -830,7 +824,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             short_output_itl=short_output_itl,
             window_s=max(poll_interval_s, _RHO_WINDOW_S),
         )
-        self._latency_prediction = None
+        self._latency_prediction: Any = None
         self._short_output_itl = short_output_itl
         # Share of requests within each objective against the mean latency. A
         # request's ITL is a mean over its own tokens and stays near the mean
@@ -859,7 +853,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         # Constrained form: the cheapest fleet whose predicted latency stays
         # within this multiple of the objectives over the horizon. Unset, the
         # fleet is chosen by good completions against GPU time.
-        self._target_margin = target_margin
+        self._target_margin: Any = target_margin
         # A smaller fleet must hold the target with this much room.
         self._down_room = 0.85
         # Measured over modelled latency (log), TTFT and ITL, of the fleet in
@@ -877,7 +871,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._warm_up_requests = 30
         # The load the requests that complete now were served under.
         self._load_ema: float | None = None
-        self._observed_outcomes = None
+        self._observed_outcomes: dict[str, Any] | None = None
         # Telemetry delivered since the last decision: a poll interval longer
         # than the telemetry interval spans several samples.
         self._unread_samples: list = []
@@ -953,7 +947,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._prefill_gpus = prefill_gpus_per_worker or gpus_per_worker
         self._kv_transfer_gbps = kv_transfer_gbps
         self._kv_bytes_per_token = kv_bytes_per_token
-        book_kwargs = {
+        book_kwargs: dict[str, Any] = {
             "cold_start_s": self._cold_start_s,
             "dt": poll_interval_s,
             "plan_steps": self._plan_steps,
@@ -1021,12 +1015,15 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         requests arrived.
         """
         self._learned_requests += interval.terminal
-        pairs = sample["completion_feedback"]["latency_samples"]
+        feedback = sample["completion_feedback"]
+        pairs = feedback["latency_samples"]
         if not pairs:
             return
         at = sample["sampled_at_ms"] / 1000
         count = len(pairs)
-        completed = interval.completed
+        # The pairs stand for the completions that produced a first token; a
+        # completion without one held no objective.
+        completed = min(interval.completed, feedback["latency_population"])
         mean_ttft = sum(ttft for ttft, _ in pairs) / count
         # Both kinds of request are recorded under the interval's mean TTFT,
         # each with its own share within the objective: the ITL rule of a
@@ -1449,8 +1446,25 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
     async def tick(
         self, scheduled_tick: ScheduledTick, tick_input: TickInput
     ) -> PlannerEffects:
+        effects, book = await self.decide(scheduled_tick, tick_input)
+        book()
+        return effects
+
+    async def decide(
+        self, scheduled_tick: ScheduledTick, tick_input: TickInput
+    ) -> tuple[PlannerEffects, Callable[..., None]]:
+        """The fleet for this tick, and the call that books it.
+
+        The tick's observations are taken in here. What follows from the
+        decision itself is entered by the returned call alone: the orders of
+        the workers it adds, the hold on calibration while the fleet changes,
+        the scale-down credit it spends. A decision that is not applied is
+        not booked, and the ticks after it plan as if it had not been made.
+        One that was applied with other targets is booked with those: the
+        call takes them as a ``ScalingDecision``.
+        """
         if self._mode == "disagg":
-            return await self._tick_disagg(scheduled_tick, tick_input)
+            return self._decide_disagg(scheduled_tick, tick_input)
         t_s = scheduled_tick.at_s
         wc = tick_input.worker_counts
         traffic = tick_input.traffic
@@ -1470,7 +1484,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
 
         observed_rps = self._observe_traffic(traffic)
         if not self._traffic_observed:
-            return self._effects(t_s, None, expected)
+            return self._effects(t_s, None, expected), self._booking(t_s, [])
 
         # None (no rank reported) counts as no observed backlog.
         queue_depth = aggregate_queue_depth(fpm, pool="all") or 0
@@ -1584,15 +1598,45 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             )
         best_action = max(best_action, reactive_floor, self._min_replicas)
         best_action = min(best_action, self._max_replicas)
-        if best_action != expected:
-            book.downsize_ticks = 0
-            book.down_credit = 0.0
-            # Added workers join the fleet in service after the cold start.
-            joins = self._cold_start_s if best_action > expected else 0.0
-            self._hold_until = t_s + joins + self._residence_s()
-        book.book(t_s, best_action)
-        self._current_replicas = best_action
-        return self._effects(t_s, None, best_action)
+        return (
+            self._effects(t_s, None, best_action),
+            self._booking(t_s, [(book, expected, best_action)]),
+        )
+
+    def _booking(
+        self, t_s: float, pools: list[tuple[_PoolBook, int, int]]
+    ) -> Callable[..., None]:
+        """The call that books a decision. ``pools`` holds the order book,
+        the fleet and the target of each pool, the decode pool last. The
+        call takes the decision that was applied where it is not this one;
+        a pool that one leaves out keeps its fleet."""
+
+        def book_decision(applied: ScalingDecision | None = None) -> None:
+            booked = []
+            for book, fleet, target in pools:
+                chosen: int | None = target
+                if applied is not None:
+                    chosen = (
+                        applied.num_prefill
+                        if book is self._book_p
+                        else applied.num_decode
+                    )
+                booked.append((book, fleet, fleet if chosen is None else chosen))
+            changed = [book for book, fleet, target in booked if target != fleet]
+            if changed:
+                # Added workers join the fleet in service after the cold start.
+                adds = any(target > fleet for _, fleet, target in booked)
+                joins = self._cold_start_s if adds else 0.0
+                self._hold_until = t_s + joins + self._residence_s()
+            for book in changed:
+                book.downsize_ticks = 0
+                book.down_credit = 0.0
+            for book, _, target in booked:
+                book.book(t_s, target)
+            if booked:
+                self._current_replicas = booked[-1][2]
+
+        return book_decision
 
     # ---- disaggregated pools ------------------------------------ #
 
@@ -2106,9 +2150,9 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         new_good = sum(s * self._good_fraction(t, i) for _, t, s, i in after)
         return after[-1][0] < before[-1][0] - 0.5 or new_good > old_good * 1.05 + 1e-6
 
-    async def _tick_disagg(
+    def _decide_disagg(
         self, scheduled_tick: ScheduledTick, tick_input: TickInput
-    ) -> PlannerEffects:
+    ) -> tuple[PlannerEffects, Callable[..., None]]:
         t_s = scheduled_tick.at_s
         wc = tick_input.worker_counts
         fpm = tick_input.fpm_observations
@@ -2128,7 +2172,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
 
         observed_rps = self._observe_traffic(tick_input.traffic)
         if not self._traffic_observed:
-            return self._effects(t_s, exp_p, exp_d)
+            return self._effects(t_s, exp_p, exp_d), self._booking(t_s, [])
         # None (no rank reported) counts as no observed backlog.
         q_p = aggregate_queue_depth(fpm, pool="prefill") or 0
         q_d = aggregate_queue_depth(fpm, pool="decode") or 0
@@ -2147,7 +2191,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         )
         # Every plan serves the measured queues; the requests that wait for
         # the pass in flight owe no queue wait.
-        queues = (float(q_p), float(q_d), self._pass_waiting(q_p, self._load_ema))
+        queues = (float(q_p), float(q_d), self._pass_waiting(q_p, self._load_ema))  # type: ignore[assignment, arg-type]
 
         def gpu_cost(n_p: int, n_d: int) -> int:
             return n_p * self._prefill_gpus + n_d * self._gpus_per_worker
@@ -2282,21 +2326,12 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
                     ),
                 )
         n_p, n_d = best
-        if n_p != exp_p:
-            self._book_p.downsize_ticks = 0
-        if n_d != exp_d:
-            self._book_d.downsize_ticks = 0
-        if (n_p, n_d) != (exp_p, exp_d):
-            joins = self._cold_start_s if n_p > exp_p or n_d > exp_d else 0.0
-            self._hold_until = t_s + joins + self._residence_s()
-        if n_p != exp_p:
-            self._book_p.down_credit = 0.0
-        if n_d != exp_d:
-            self._book_d.down_credit = 0.0
-        self._book_p.book(t_s, n_p)
-        self._book_d.book(t_s, n_d)
-        self._current_replicas = n_d
-        return self._effects(t_s, n_p, n_d)
+        return (
+            self._effects(t_s, n_p, n_d),
+            self._booking(
+                t_s, [(self._book_p, exp_p, n_p), (self._book_d, exp_d, n_d)]
+            ),
+        )
 
     async def shutdown(self) -> None:
         return None

@@ -52,6 +52,8 @@ class ScheduledTick:
     # online demand, and dispatcher feedback) for the native batch policy.
     need_batch_scheduling: bool = False
     at_monotonic_s: Optional[float] = None
+    # The whole-fleet policy (mpc_scaling or agent_scaling) decides on this tick.
+    run_fleet_policy: bool = False
 
 
 @dataclass
@@ -99,6 +101,10 @@ class WorkerCounts:
     # rollout, or unobserved spec update anywhere in the deployment.
     pending_num_prefill: int = 0
     pending_num_decode: int = 0
+    # Workers that were removed and still hold their GPUs while they finish
+    # their requests. Zero where the adapter does not count them.
+    draining_num_prefill: int = 0
+    draining_num_decode: int = 0
 
     @property
     def startup_in_progress(self) -> bool:

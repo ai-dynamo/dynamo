@@ -547,6 +547,13 @@ hardware offload recipe.
   `PlannerConfig` defaults and normalization. The default target is `throughput`, which enables
   load scaling and disables throughput scaling. Throughput scaling with `target: sla` requires
   both TTFT and ITL thresholds.
+- `planner.mpc_scaling` and `planner.agent_scaling` hold the `PlannerConfig` block of that name
+  in a prediction; a recommendation lists them under `planner.scaling_policy.preset`. Either
+  replaces load and throughput scaling and requires both TTFT and ITL thresholds. A prediction
+  also requires `planner.target: sla`. A recommendation has no `planner.target`: it requires
+  `optimization.target: goodput` or `goodput_per_gpu`, and the Planner target follows from it.
+  See
+  [Replay MPC and Agent Scaling](../../developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx#replay-mpc-and-agent-scaling-experimental).
 - `planner.max_num_gpus` maps to Planner's `max_gpu_budget` (default 8); concrete predictions
   also accept `min_num_gpus` for `min_gpu_budget` (default -1, no floor). Recommendations carry
   `optimization.constraints.min_candidate_gpus` into that runtime floor when set. Other candidate
