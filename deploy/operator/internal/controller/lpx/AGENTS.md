@@ -63,7 +63,10 @@ SPDX-License-Identifier: Apache-2.0
 # Observation and Retries
 
 - Read workload dependencies through the cached client and validate them once
-  per reconciliation; do not add uncached reads or pre-write revalidation.
+  per reconciliation. On an identity Secret cache miss during download,
+  read the Secret directly before comparing templates. This also handles
+  delayed cache delivery when no download retries remain. Do not create the
+  Secret during this check or repeat the read before a write.
 - Cyborg GPU resolution is a validation-only exception to dependency watches.
   Do not add ResourceClaim, ResourceClaimTemplate, or DeviceClass watches for it:
   the resolved count does not affect the rendered workload. Lookup failures use

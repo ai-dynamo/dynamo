@@ -87,6 +87,32 @@ type workloadRequests struct {
 	missing  []*lpxv1alpha1.LPUPipelineRequest
 }
 
+func (w workloadRequests) forStatus(appliedRequests map[string]*lpxv1alpha1.LPUPipelineRequest, group *grovev1alpha1.PodCliqueScalingGroup, pcs *grovev1alpha1.PodCliqueSet, dgd *v1beta1.DynamoGraphDeployment, name string, members int, applied bool) (map[string]*lpxv1alpha1.LPUPipelineRequest, bool) {
+	if w.workload != nil && len(w.workload.ComponentNames()) == members {
+		return w.retained, w.matches(pcs, group) && len(w.missing) == 0
+	}
+	if !applied {
+		return w.retained, false
+	}
+	// Only an unresolved model can borrow a receipt from the applied template.
+	requests := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
+	maps.Copy(requests, w.retained)
+	replicas := ptr.Deref(dgd.GetComponentByName(name).Replicas, group.Spec.Replicas)
+	for key, request := range appliedRequests {
+		ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+		if ref.Name != group.Name || ref.ReplicaIndex >= int64(replicas) {
+			continue
+		}
+		if w.workload != nil && slices.ContainsFunc(w.workload.ModelProjections(), func(p *lpx.ModelProjection) bool {
+			return p.Model() == request.Annotations[pipelineRequestModelAnnotation]
+		}) {
+			continue
+		}
+		requests[key] = request
+	}
+	return requests, len(w.missing) == 0
+}
+
 func (w workloadRequests) matches(pcs *grovev1alpha1.PodCliqueSet, group *grovev1alpha1.PodCliqueScalingGroup) bool {
 	digest := w.workload.Digest().String()
 	if group.Annotations[lpx.WorkloadDigestAnnotation] != digest {

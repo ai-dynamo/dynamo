@@ -252,9 +252,13 @@ func TestPartialCheckpointDiscovery(t *testing.T) {
 			pin.completed = time.Now().Add(-time.Hour).Truncate(time.Second)
 			registry.ModelRegistry = &snapshotFailureRegistry{ModelRegistry: registry.ModelRegistry, id: other.LPX.BuildID, err: errors.New("manifest offline")}
 			dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "next")
-			for range 2 {
+			for pass := range 2 {
 				_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
 				require.ErrorContains(t, err, "manifest offline")
+				if pass == 0 {
+					require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
+					require.Equal(t, pin.completed, child.Status.CheckpointDownload.LastCheckedAt.Time)
+				}
 				processDownloads(t, r.downloads)
 			}
 			require.Same(t, pin, r.downloads.jobs[checkpointTestKey])

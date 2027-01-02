@@ -529,6 +529,7 @@ func TestIndependentLPXRoleScalingAndReadiness(t *testing.T) {
 	require.True(t, meta.IsStatusConditionFalse(child.Status.Conditions, v1alpha1.LPXReadyCondition))
 	require.True(t, meta.IsStatusConditionFalse(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition))
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Components[second.ComponentName].Conditions, v1alpha1.LPXReadyCondition))
+	require.Contains(t, meta.FindStatusCondition(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition).Message, "requested worker count")
 	require.False(t, meta.IsStatusConditionTrue(child.Status.Conditions, "ScalingDeferred"))
 
 	worker := &grovev1alpha1.PodClique{}
@@ -615,24 +616,42 @@ func TestLPXPartialManifestWorkerValidation(t *testing.T) {
 	reconcileAndReload(t, r, child)
 	require.True(t, workloadApplied(child))
 	for i, w := range workloads {
-		r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: errors.New("manifest offline"), id: dgd.Spec.Components[1-i].LPX.BuildID}
-		worker := &grovev1alpha1.PodClique{}
-		require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: child.Namespace, Name: w.ConductorCliqueName(0)}, worker))
-		for _, width := range []int32{6, 8} {
-			worker.Spec.Replicas = width
-			markLPXTestObjectsReady([]client.Object{worker})
-			require.NoError(t, r.Update(ctx, worker))
-			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
-			require.ErrorContains(t, err, "manifest offline")
-			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(child), child))
-			ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
-			if width == 6 {
-				require.Equal(t, v1alpha1.LPXReadyReasonFailed, ready.Reason)
-				require.Contains(t, ready.Message, "fanoutFactor")
+		for _, missing := range []int{1 - i, i, -1} {
+			if missing >= 0 {
+				r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: errors.New("manifest offline"), id: dgd.Spec.Components[missing].LPX.BuildID}
 			} else {
-				require.Equal(t, metav1.ConditionTrue, ready.Status)
+				r.config.Orchestrators.Grove.TerminationDelay.Duration = time.Minute
+				r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/refresh"}}
+			}
+			worker := &grovev1alpha1.PodClique{}
+			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: child.Namespace, Name: w.ConductorCliqueName(0)}, worker))
+			for _, width := range []int32{6, 8} {
+				worker.Spec.Replicas = width
+				markLPXTestObjectsReady([]client.Object{worker})
+				require.NoError(t, r.Update(ctx, worker))
+				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
+				if missing >= 0 {
+					require.ErrorContains(t, err, "manifest offline")
+				} else if width == 8 {
+					require.NoError(t, err)
+				}
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(child), child))
+				ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
+				require.True(t, meta.IsStatusConditionTrue(child.Status.Components[workloads[1-i].ServingComponentName()].Conditions, v1alpha1.LPXReadyCondition))
+				require.Equal(t, ready.Reason, meta.FindStatusCondition(child.Status.Components[w.ServingComponentName()].Conditions, v1alpha1.LPXReadyCondition).Reason)
+				if width == 6 {
+					require.Equal(t, v1alpha1.LPXReadyReasonFailed, ready.Reason)
+					if missing == i {
+						require.Contains(t, ready.Message, "multiple of 4")
+					} else {
+						require.Contains(t, ready.Message, "fanoutFactor")
+					}
+				} else {
+					require.Equal(t, metav1.ConditionTrue, ready.Status)
+				}
 			}
 		}
+		r.config.Orchestrators.Grove.TerminationDelay.Duration = 0
 	}
 }
 
@@ -2456,7 +2475,7 @@ func TestLPXModelScaleDownRecreatesPodCliqueSet(t *testing.T) {
 }
 
 func TestLPXExternalAgentRetirementDuringOutage(t *testing.T) {
-	for _, outage := range []string{"manifest", "exhausted refresh"} {
+	for _, outage := range []string{"manifest", "exhausted refresh", "identity timeout"} {
 		t.Run(outage, func(t *testing.T) {
 			ctx := t.Context()
 			child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
@@ -2477,6 +2496,12 @@ func TestLPXExternalAgentRetirementDuringOutage(t *testing.T) {
 				r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}, err: map[string]error{"gs://bucket/cold": errors.New("offline")}}
 				reconcileAndReload(t, r, child)
 				exhaustDownload(t, r.downloads, "gs://bucket/cold")
+				if outage == "identity timeout" {
+					r.Client = withoutCachedIdentity(r.Client)
+					r.apiReader = interceptor.NewClient(r.apiReader.(client.WithWatch), interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+						return context.DeadlineExceeded
+					}})
+				}
 			}
 			group := &grovev1alpha1.PodCliqueScalingGroup{}
 			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: child.Namespace, Name: selected.workload.ScalingGroup()}, group))
@@ -2494,6 +2519,8 @@ func TestLPXExternalAgentRetirementDuringOutage(t *testing.T) {
 				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
 				if outage == "manifest" {
 					require.ErrorContains(t, err, "manifest offline")
+				} else if outage == "identity timeout" {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
 				} else {
 					require.NoError(t, err)
 				}
@@ -2597,6 +2624,15 @@ func TestLPXNativeScaleToZeroPreservesPodCliqueSetTemplate(t *testing.T) {
 	require.Equal(t, pcsUID, metav1.GetControllerOf(replacement).UID)
 }
 
+func withoutCachedIdentity(c client.Client) client.Client {
+	return interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*corev1.Secret); ok {
+			return apierrors.NewNotFound(corev1.Resource("secrets"), key.Name)
+		}
+		return cl.Get(ctx, key, obj, opts...)
+	}})
+}
+
 func TestExhaustedRefreshAllowsScaleIn(t *testing.T) {
 	for _, tc := range []struct {
 		name, artifact string
@@ -2669,13 +2705,52 @@ func TestExhaustedRefreshAllowsScaleIn(t *testing.T) {
 			require.NoError(t, r.Update(ctx, group))
 			dgd.GetComponentByName("lpx").Replicas = new(int32(1))
 			updateTestDGD(t, r, child, dgd)
+			if tc.cold && artifact == modelDownloadTestBuildID {
+				r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: errors.New("manifest unavailable")}
+				reconcileAndReload(t, r, child)
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(group), group))
+				require.EqualValues(t, 2, group.Spec.Replicas)
+				require.True(t, getTestPipelineRequest(t, ctx, r, child.Namespace, tail.Name).DeletionTimestamp.IsZero())
+				require.True(t, getTestPipelineRequest(t, ctx, r, child.Namespace, first.Name).DeletionTimestamp.IsZero())
+				r.modelRegistry = registry
+			}
 			baseClient := r.Client.(client.WithWatch)
-			r.Client = interceptor.NewClient(baseClient, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if _, ok := obj.(*corev1.Secret); ok {
-					return apierrors.NewNotFound(corev1.Resource("secrets"), key.Name)
+			r.Client = withoutCachedIdentity(baseClient)
+			if tc.cold && artifact == checkpointTestKey {
+				for _, failure := range []string{"timeout", "foreign", "rotated"} {
+					r.apiReader = interceptor.NewClient(baseClient, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if failure == "timeout" {
+							return context.DeadlineExceeded
+						}
+						if err := cl.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						secret := obj.(*corev1.Secret)
+						if failure == "foreign" {
+							secret.OwnerReferences = nil
+						} else {
+							replacement, err := newClientIdentitySecret(secret.Namespace, secret.Name)
+							require.NoError(t, err)
+							secret.Data = replacement.Data
+						}
+						return nil
+					}})
+					result := reconcileAndReload(t, r, child)
+					ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
+					switch failure {
+					case "timeout":
+						require.Contains(t, ready.Message, context.DeadlineExceeded.Error())
+					case "foreign":
+						require.Contains(t, ready.Message, "not controlled")
+					default:
+						require.Equal(t, v1alpha1.LPXReadyReasonPending, ready.Reason)
+					}
+					require.Positive(t, result.RequeueAfter)
+					require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(group), group))
+					require.EqualValues(t, 2, group.Spec.Replicas)
 				}
-				return cl.Get(ctx, key, obj, opts...)
-			}})
+				r.apiReader = baseClient
+			}
 			reconcileAndReload(t, r, child)
 			r.Client = baseClient
 			require.EqualValues(t, 2, child.Status.Components["lpx"].Replicas)
@@ -2713,7 +2788,12 @@ func TestExhaustedRefreshAllowsScaleIn(t *testing.T) {
 				require.NoError(t, r.Update(ctx, group))
 			}
 			updateTestDGD(t, r, child, dgd)
-			reconcileAndReload(t, r, child)
+			result = reconcileAndReload(t, r, child)
+			if tc.cold {
+				require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
+			} else {
+				require.Zero(t, result.RequeueAfter)
+			}
 			require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, "before publishing")
 			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(group), group))
 			if tc.external {
@@ -3550,14 +3630,94 @@ func TestLPXPartialManifestReadiness(t *testing.T) {
 		}
 	}
 	t.Log("A former serving component must wait to join the shared group as a draft")
-	previous := child.Status.Components["second"].ComponentReplicaStatus
+	oldGroup := &grovev1alpha1.PodCliqueScalingGroup{}
+	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: child.Namespace, Name: lpxTestWorkloadByName(t, workloads, "second").ScalingGroup()}, oldGroup))
+	oldGroup.Status.AvailableReplicas = 0
+	require.NoError(t, r.Update(ctx, oldGroup))
 	dgd.GetComponentByName("lpx").Replicas = new(int32(1))
 	dgd.GetComponentByName("second").Roles[0].PodTemplate.Spec.InitContainers = nil
 	dgd.GetComponentByName("second").LPX.BuildID = modelDownloadTestBuildID
 	updateTestDGD(t, r, child, dgd)
 	reconcileAndReload(t, r, child)
-	require.Equal(t, previous, child.Status.Components["second"].ComponentReplicaStatus)
+	require.EqualValues(t, 2, child.Status.Components["second"].Replicas)
+	require.Equal(t, new(int32(0)), child.Status.Components["second"].AvailableReplicas)
 	require.Equal(t, metav1.ConditionUnknown, meta.FindStatusCondition(child.Status.Components["second"].Conditions, v1alpha1.LPXReadyCondition).Status)
+}
+
+func TestLPXTemplateChangeDuringDownload(t *testing.T) {
+	for _, change := range []string{"policy", "image", "restart"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
+			r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
+			objects := lpxMaterializedObjects(t, r, child, dgd, selected)
+			markLPXTestObjectsReady(objects)
+			createLPXTestObjects(t, ctx, r.Client, objects...)
+			pcs := findLPXTestPodCliqueSet(t, objects)
+			publishBoundLPXForTest(t, r, child, selected, pcs)
+			reconcileAndReload(t, r, child)
+			switch change {
+			case "restart":
+				child.Annotations = map[string]string{dynamo.LPXRestartAnnotation: "2026-11-15T12:00:00Z"}
+				require.NoError(t, r.Update(ctx, child))
+			case "image":
+				dgd.Spec.Components[0].Roles[0].PodTemplate.Spec.Containers[0].Image = "runtime:next"
+			case "policy":
+				dgd.Spec.Components[0].LPX.Scheduling = &v1beta1.SchedulingSpec{AttemptDeadlineSeconds: new(int64(60))}
+			}
+			updateTestDGD(t, r, child, dgd)
+			r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/refresh"}}
+			reconcileAndReload(t, r, child)
+			if change == "policy" {
+				require.True(t, meta.IsStatusConditionTrue(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition))
+				return
+			}
+			for range 2 {
+				status := child.Status.Components["lpx"]
+				require.Equal(t, new(int32(1)), status.AvailableReplicas)
+				require.Zero(t, status.UpdatedReplicas)
+				require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+				r.modelRegistry = registry
+				reconcileAndReload(t, r, child)
+			}
+		})
+	}
+}
+
+func TestLPXPartialRegistryChange(t *testing.T) {
+	for _, missing := range []string{"draft-build", "target-build"} {
+		t.Run(missing, func(t *testing.T) {
+			ctx := t.Context()
+			child, dgd, registry := newLPXSpecDecodeTestDGD(t)
+			r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
+			objects := lpxMaterializedObjects(t, r, child, dgd, selected)
+			markLPXTestObjectsReady(objects)
+			createLPXTestObjects(t, ctx, r.Client, objects...)
+			pcs := findLPXTestPodCliqueSet(t, objects)
+			publishBoundLPXForTest(t, r, child, selected, pcs)
+			reconcileAndReload(t, r, child)
+			require.True(t, workloadApplied(child))
+			root := t.TempDir()
+			readable, index := "target-build", 2
+			if missing == "target-build" {
+				readable, index = "draft-build", 0
+			}
+			writeLPXTestBuild(t, root, readable, []int{11, 12}, lpx.PipelineSingle)
+			changed, err := lpx.NewModelRegistry(root, nil)
+			require.NoError(t, err)
+			r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: changed, id: missing, err: errors.New("offline")}
+			for _, phase := range []lpxv1alpha1.RequestPhase{lpxv1alpha1.RequestPhaseBound, lpxv1alpha1.RequestPhaseUnsupported} {
+				old := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[index].Name)
+				old.Status = newTestPipelineRequest(child, pcs, old.Name, time.Now(), phase).Status
+				require.NoError(t, r.Update(ctx, old))
+				_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
+				require.ErrorContains(t, err, "offline")
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(child), child))
+				require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+				require.Equal(t, new(int32(1)), child.Status.Components["lpx"].AvailableReplicas)
+			}
+		})
+	}
 }
 
 func TestLPXServingRoleChangesDuringDownload(t *testing.T) {
@@ -3585,6 +3745,7 @@ func TestLPXServingRoleChangesDuringDownload(t *testing.T) {
 	}
 	draft := child.Status.Components["draft"].ComponentReplicaStatus
 	require.EqualValues(t, 2, draft.Replicas)
+	draft.UpdatedReplicas = 0
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition))
 
 	t.Log("Moving the target to a different Agent supersedes its old refusal")
@@ -3602,21 +3763,41 @@ func TestLPXServingRoleChangesDuringDownload(t *testing.T) {
 
 	checkSet()
 	t.Log("A readable sibling retains its rejection at the same Agent position")
-	for _, name := range []string{"draft", "lpx"} {
+	for _, tc := range []struct {
+		missing    string
+		count      *int32
+		rejected   int
+		diagnostic string
+	}{
+		{"draft", nil, 2, ""}, {"draft", new(int32(3)), 2, ""}, {"draft", new(int32(2)), 2, "target rejected"}, {"lpx", new(int32(2)), 0, "draft rejected"},
+	} {
 		edited = dgd.DeepCopy()
-		edited.GetComponentByName(name).LPX.BuildID = "draft-weights"
+		edited.GetComponentByName("draft").Replicas = tc.count
+		edited.GetComponentByName(tc.missing).LPX.BuildID = "draft-weights"
 		cold.ModelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, id: "draft-weights", err: errors.New("unavailable")}
-		if name == "lpx" {
-			rejected := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[0].Name)
-			rejected.Status = target.Status
-			require.NoError(t, r.Update(ctx, rejected))
+		for _, i := range []int{0, 2} {
+			req := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[i].Name)
+			phase := lpxv1alpha1.RequestPhaseBound
+			if i == tc.rejected {
+				phase = lpxv1alpha1.RequestPhaseUnsupported
+			}
+			req.Status = newTestPipelineRequest(child, pcs, req.Name, time.Now(), phase).Status
+			req.Status.Diagnostics = []lpxv1alpha1.StatusDiagnostic{{Detail: []string{"draft rejected", "", "target rejected"}[i]}}
+			require.NoError(t, r.Update(ctx, req))
 		}
 		updateTestDGD(t, r, child, edited)
 		reconcileAndReload(t, r, child)
-		require.Equal(t, v1alpha1.LPXReadyReasonFailed, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+		for _, conditions := range [][]metav1.Condition{child.Status.Conditions, child.Status.Components["lpx"].Conditions} {
+			ready := meta.FindStatusCondition(conditions, v1alpha1.LPXReadyCondition)
+			if tc.diagnostic == "" {
+				require.Equal(t, v1alpha1.LPXReadyReasonPending, ready.Reason)
+			} else {
+				require.Equal(t, v1alpha1.LPXReadyReasonFailed, ready.Reason)
+				require.Contains(t, ready.Message, tc.diagnostic)
+			}
+		}
 		checkSet()
 	}
-
 	t.Log("The promoted draft must wait for its own group")
 	cold.ModelRegistry = registry
 	split := dgd.DeepCopy()
@@ -3681,7 +3862,8 @@ func TestLPXPromotedDraftReusesGroupName(t *testing.T) {
 	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: &snapshotFailureRegistry{ModelRegistry: builds, id: "unavailable", err: errors.New("unavailable")}, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/build"}}
 	updateTestDGD(t, r, child, dgd)
 	reconcileAndReload(t, r, child)
-	require.Equal(t, v1beta1.ComponentKindPodCliqueScalingGroup, child.Status.Components["lpx"].ComponentKind)
+	require.Equal(t, v1beta1.ComponentKindPodClique, child.Status.Components["lpx"].ComponentKind)
+	require.EqualValues(t, 2, child.Status.Components["lpx"].Replicas)
 	require.Equal(t, metav1.ConditionUnknown, meta.FindStatusCondition(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition).Status)
 	current := child.Status.Components["a"]
 	require.Equal(t, new(int32(1)), current.AvailableReplicas)
@@ -3750,7 +3932,7 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 				request.Generation = *request.Status.ObservedGeneration
 			}
 			observed := deployment.DeepCopy()
-			prepare.reconcileReadiness(t.Context(), observed, dgd, pcs, scalingGroupsByComponent(pcs, pcsgs, dgd), pclqs, appliedPipelineRequests(pcs, pcsgs, requests), nil, true)
+			prepare.reconcileReadiness(t.Context(), observed, dgd, pcs, pcsgs, pclqs, appliedPipelineRequests(pcs, pcsgs, requests), nil, true)
 			require.Len(t, observed.Status.Components, 2)
 			draft, target := observed.Status.Components["draft"], observed.Status.Components["lpx"]
 			wantNamespace := "previous"
@@ -3772,12 +3954,16 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 				require.Equal(t, new(int32(1)), target.AvailableReplicas)
 				unaccepted := pcs.DeepCopy()
 				unaccepted.Generation++
+				for _, template := range unaccepted.Spec.Template.Cliques {
+					template.Labels[consts.KubeLabelDynamoWorkerHash] = "next"
+				}
+				scaling := dgd.DeepCopy()
+				scaling.Status.Components = nil
 				pending := observed.DeepCopy()
-				prepare.reconcileReadiness(t.Context(), pending, dgd, unaccepted, scalingGroupsByComponent(unaccepted, pcsgs, dgd), pclqs, appliedPipelineRequests(unaccepted, pcsgs, requests), nil, true)
+				prepare.reconcileReadiness(t.Context(), pending, scaling, unaccepted, pcsgs, pclqs, appliedPipelineRequests(unaccepted, pcsgs, requests), nil, true)
 				require.Equal(t, wantNamespace, pending.Status.Components["draft"].RuntimeNamespace)
 				require.Equal(t, wantNamespace, pending.Status.Components["lpx"].RuntimeNamespace)
-				scaling := dgd.DeepCopy()
-				scaling.GetComponentByName("lpx").Replicas = new(int32(2))
+				scaling.GetComponentByName("lpx").Replicas = new(int32(1))
 				zeroPCS := pcs.DeepCopy()
 				for _, template := range zeroPCS.Spec.Template.Cliques {
 					template.Labels[consts.KubeLabelDynamoWorkerHash] = "next"
@@ -3785,7 +3971,7 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 				zero := pcsg.DeepCopy()
 				zero.Spec.Replicas, zero.Status.Replicas, zero.Status.UpdatedReplicas = 0, 0, 0
 				pcsgs[zero.Name] = zero
-				prepare.reconcileReadiness(t.Context(), pending, scaling, zeroPCS, scalingGroupsByComponent(zeroPCS, pcsgs, scaling), nil, nil, nil, true)
+				prepare.reconcileReadiness(t.Context(), pending, scaling, zeroPCS, pcsgs, nil, nil, nil, true)
 				require.Equal(t, wantNamespace, pending.Status.Components["lpx"].RuntimeNamespace)
 			} else {
 				require.True(t, meta.IsStatusConditionFalse(draft.Conditions, v1alpha1.LPXReadyCondition))
@@ -5170,9 +5356,21 @@ func TestLPXCoherentUpdateDefersScaleAndRequestRetirement(t *testing.T) {
 	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
 	require.Equal(t, departing.UID, getTestPipelineRequest(t, ctx, r, child.Namespace, departing.Name).UID)
 	r.modelRegistry = registry
+	reconcileAndReload(t, r, child)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
+	require.Equal(t, grovev1alpha1.CoherentStrategy, pcs.Spec.UpdateStrategy.Type)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(group), group))
+	require.EqualValues(t, 2, group.Spec.Replicas)
+	require.True(t, getTestPipelineRequest(t, ctx, r, child.Namespace, departing.Name).DeletionTimestamp.IsZero())
 	t.Log("Complete the rollout and allow the queued scale-in and strategy edit")
 	pcs.Status.UpdateProgress.UpdateEndedAt = new(metav1.Now())
 	require.NoError(t, r.Update(ctx, pcs))
+	r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: errors.New("manifest offline")}
+	_, err := r.Reconcile(ctx, request)
+	require.ErrorContains(t, err, "manifest offline")
+	require.NoError(t, r.Get(ctx, request.NamespacedName, child))
+	require.True(t, meta.IsStatusConditionFalse(child.Status.Conditions, "ScalingDeferred"))
+	r.modelRegistry = registry
 	for range 3 {
 		_, err := r.Reconcile(ctx, request)
 		require.NoError(t, err)

@@ -16,6 +16,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -84,8 +85,29 @@ func TestRemovedBuildDuringManifestFailure(t *testing.T) {
 	require.NoError(t, err)
 	processDownloads(t, r.downloads)
 	component.LPX.BuildID = modelDownloadTestSecondBuildID
-	_, _, err = r.prepareWorkloads(t.Context(), child, dgd, false)
-	require.ErrorContains(t, err, "manifest offline")
+	q := r.downloads
+	active, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	q.jobs[modelDownloadTestBuildID].cancel = cancel
+	q.ensure(other, modelDownloadTestBuildID, nil)
+	q.ensure(dgd, checkpointTestKey, nil, modelDownloadTestSecondBuildID)
+	pin := q.jobs[checkpointTestKey]
+	for _, shared := range []bool{true, false} {
+		if !shared {
+			q.ensure(dgd, modelDownloadTestBuildID, nil)
+			q.releaseExcept(client.ObjectKeyFromObject(other), nil)
+		}
+		registry.beforeAcquire = func() {
+			require.Equal(t, shared, active.Err() == nil)
+			require.Same(t, pin, q.jobs[checkpointTestKey])
+			if shared {
+				require.NotContains(t, q.jobs[modelDownloadTestBuildID].owners, client.ObjectKeyFromObject(dgd))
+			}
+		}
+		_, _, err = r.prepareWorkloads(t.Context(), child, dgd, false)
+		require.ErrorContains(t, err, "manifest offline")
+	}
+	registry.beforeAcquire = nil
 
 	t.Log("The original build gets a fresh attempt after its last owner left")
 	component.LPX.BuildID = modelDownloadTestBuildID
@@ -103,11 +125,15 @@ type fakeModelDownloadRegistry struct {
 	calls           []string
 	checkpointCalls []string
 
-	buildURL *url.URL
-	order    []string
+	beforeAcquire func()
+	buildURL      *url.URL
+	order         []string
 }
 
 func (r *fakeModelDownloadRegistry) AcquireBuild(ctx context.Context, id string) (*lpx.Build, error) {
+	if r.beforeAcquire != nil {
+		r.beforeAcquire()
+	}
 	r.order = append(r.order, "snapshot")
 	return r.ModelRegistry.AcquireBuild(ctx, id)
 }

@@ -50,6 +50,14 @@ func groveNameLength(cliqueName string, replica int32) int {
 	return len(cliqueName) - len(fmt.Sprintf("-0--%d-", replica))
 }
 
+func TestValidateReplicas(t *testing.T) {
+	t.Log("Accept an observed capacity only in the supported range")
+	for _, replicas := range []int32{-1, 0, 1, 2496, 2497, math.MaxInt32} {
+		err := ValidateReplicas(replicas)
+		require.Equal(t, replicas < 0 || replicas > 2496, err != nil, "replicas=%d: %v", replicas, err)
+	}
+}
+
 func TestSoleWorkloadNames(t *testing.T) {
 	t.Parallel()
 
@@ -132,12 +140,6 @@ func TestSoleWorkloadNames(t *testing.T) {
 			t.Log("Reject a PodCliqueSet name that is one character too long")
 			_, err = ResolveWorkloads(t.Context(), reader, dgd, pcsName+"a", registry)
 			require.ErrorContains(t, err, "exceeds the LPX maximum of 38 characters")
-
-			t.Log("Accept an observed capacity only in the supported range")
-			for _, replicas := range []int32{-1, 0, 1, 2496, 2497, math.MaxInt32} {
-				err := ValidateReplicas(replicas)
-				require.Equal(t, replicas < 0 || replicas > 2496, err != nil, "replicas=%d: %v", replicas, err)
-			}
 
 			t.Log("Accept an authored capacity only in the supported range")
 			authored := []int32{1}

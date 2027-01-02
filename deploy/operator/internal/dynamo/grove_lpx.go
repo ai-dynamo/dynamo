@@ -97,7 +97,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 	capacityMatches := ptr.Deref(component.Replicas, replicas) == replicas
 	completed = capacityMatches && pcsg.Status.Replicas == replicas && pcsg.Status.UpdatedReplicas == replicas
 	conductor := component.ComponentRole(v1beta1.ComponentRoleLPXConductor)
-	unreadyMessage := ""
+	var unreadyMessage, resizeMessage string
 	for replica := range replicas {
 		replicaReady := true
 		for _, template := range pcs.Spec.Template.Cliques {
@@ -111,7 +111,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 			clique := pclqs[name]
 			readiness := lpxCliqueReadiness(ctx, clique, name, *hash, isDraft)
 			if workerCountPending(clique, conductor) {
-				unreadyMessage = cmp.Or(unreadyMessage, fmt.Sprintf("Waiting for %s to apply the requested worker count", name))
+				resizeMessage = cmp.Or(resizeMessage, fmt.Sprintf("Waiting for %s to apply the requested worker count", name))
 			}
 			if template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleAgent && !agents[name] {
 				readiness.ready = false
@@ -138,7 +138,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 			verifiedAvailable++
 		}
 	}
-	if unreadyMessage != "" {
+	if unreadyMessage = cmp.Or(unreadyMessage, resizeMessage); unreadyMessage != "" {
 		return pending(unreadyMessage)
 	}
 	if !capacityMatches {
