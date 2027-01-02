@@ -243,7 +243,7 @@ struct RoutingNvExt {
 }
 
 /// Case-insensitive lookup of the first non-empty, trimmed value for `name`.
-fn first_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn first_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
