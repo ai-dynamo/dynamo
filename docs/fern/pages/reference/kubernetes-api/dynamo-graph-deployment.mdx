@@ -71,6 +71,10 @@ its old name. Admission permits only the operator to set
 once set. Keep this annotation out of authored manifests. The controller
 confirms a missing key on the API server before requiring DGD recreation.
 
+LPX components do not use this key selection. The operator preserves Secret
+names and key selections in LPX role volumes, including projected volumes.
+See [LPX client identity](../../developer-guide/security/secure-deployment-guidelines.md#lpx-client-identity).
+
 ## Grove multinode restart cascade (opt-in)
 
 Set `metadata.annotations["nvidia.com/grove-recreate-group-on-pod-restart"]: "true"` on a Grove-backed DGD to delete all Pods of an eligible multi-node replica when any of its containers restarts, instead of restarting the container in place; Grove then creates replacement Pods that must be scheduled again. Use it for multi-node backends, such as vLLM, whose peers do not exit when the leader or a worker restarts. The operator waits until the triggering Pod is at least 60 seconds old before cascading, and an operator restart can lose an in-flight update or pending delay. Inter-pod GMS, failover (intra-pod and inter-pod), and LPX components are rejected at admission and excluded. Each recreation records a `Warning` event with reason `MultinodeRestartCascade` on the DGD (with the restarted Pod as the related object), so you can confirm it with `kubectl describe dgd` or `kubectl get events --field-selector reason=MultinodeRestartCascade`.

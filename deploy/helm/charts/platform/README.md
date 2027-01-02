@@ -230,6 +230,19 @@ every Pod that `kubectl get pods` lists has a line, and all lines show the same 
 the rules above. A `clusterId` such as `$(POD_NAME)` gave each Pod its own value, which changed
 whenever the Pod was replaced, so there is no one name to keep.
 
+##### LPX client identity no longer includes SSH keys
+
+Before you upgrade, remove MPI launch commands, SSH key mounts and the associated
+volumes from LPX role templates. Use runtime images that start without SSH.
+
+The operator no longer redirects references to the configured MPI SSH Secret
+to the DGD's identity Secret. If you keep a reference, the Pod can mount a
+shared key or fail to start if the Secret is missing. This change can restart
+Pods whose templates reference that Secret.
+
+New `lpx-id-<DGD UID>` Secrets contain only `client.key` and `client.pem`.
+The operator leaves existing immutable Secrets unchanged.
+
 ##### LPX units-only deployment contract
 
 **Change:** LPX reconciliation reads `deployment.v1.capnp.bin` with explicit `lpuUnits`.
