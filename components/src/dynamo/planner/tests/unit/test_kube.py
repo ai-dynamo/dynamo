@@ -425,7 +425,6 @@ def _dgd_without_adapter(resource_version: str, **component) -> dict:
 
 
 def test_update_dgd_replicas_directly_rereads_after_conflict(k8s_api, mock_custom_api):
-    """A DGD changed between the read and the apply is read again and written."""
     mock_custom_api.get_namespaced_custom_object.side_effect = [
         _dgd_without_adapter("42"),
         _dgd_without_adapter("43"),
