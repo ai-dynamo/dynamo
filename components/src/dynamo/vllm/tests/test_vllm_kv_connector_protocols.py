@@ -19,6 +19,7 @@ from typing import Optional
 
 import pytest
 
+import dynamo.vllm.kv_connector_protocols as protocols
 from dynamo.vllm.kv_connector_protocols import (
     KV_CONNECTOR_PROTOCOLS,
     KvConnectorProtocol,
@@ -537,6 +538,114 @@ def test_registry_keys_match_vllm_connector_names():
     }
     for cls in KV_CONNECTOR_PROTOCOLS.values():
         assert issubclass(cls, KvConnectorProtocol)
+
+
+class _BootstrapProtocol(NixlConnectorProtocol):
+    supports_bootstrap_handoff = True
+
+
+@pytest.fixture
+def installed_protocol(tmp_path, monkeypatch):
+    """Expose real package metadata, including an unrelated unloadable plugin."""
+    metadata = tmp_path / "connector_test-1.0.dist-info"
+    metadata.mkdir()
+    (metadata / "entry_points.txt").write_text(
+        "[dynamo.vllm.kv_connector_protocols]\n"
+        f"TestConnector = {__name__}:_BootstrapProtocol\n"
+        f"InvalidConnector = {__name__}:_config\n"
+        f"AbstractConnector = {__name__}:KvConnectorProtocol\n"
+        "Unrelated = missing_package:Protocol\n"
+        "NixlConnector = missing_package:Protocol\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    protocols._external_protocol.cache_clear()
+    yield
+    protocols._external_protocol.cache_clear()
+
+
+@pytest.mark.parametrize("wrapper", [None, "MultiConnector", "PdConnector"])
+def test_installed_protocol_resolution(installed_protocol, wrapper):
+    cfg = _config("TestConnector", engine_id="child")
+    if wrapper:
+        cfg = _config(
+            wrapper,
+            engine_id="parent",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "LMCacheMPConnector"},
+                    {"kv_connector": "TestConnector", "engine_id": "child"},
+                ]
+            },
+        )
+    proto = make_kv_connector_protocol(cfg)
+    assert protocols.bootstrap_handoff_supported(cfg)
+    assert type(proto) is _BootstrapProtocol
+    assert proto._vllm_config.kv_transfer_config.engine_id == "child"
+    assert proto._vllm_config.kv_transfer_config.kv_connector == "TestConnector"
+
+
+def test_plugin_discovery_is_lazy_and_cached(installed_protocol, monkeypatch):
+    real_entry_points = protocols.entry_points
+    calls = []
+
+    def discover(*, group, name):
+        calls.append((group, name))
+        return real_entry_points(group=group, name=name)
+
+    monkeypatch.setattr(protocols, "entry_points", discover)
+    make_kv_connector_protocol(_config("NixlConnector"))
+    assert calls == []
+    first = make_kv_connector_protocol(_config("TestConnector"))
+    second = make_kv_connector_protocol(_config("TestConnector"))
+    assert first is not second
+    assert calls == [("dynamo.vllm.kv_connector_protocols", "TestConnector")]
+
+
+@pytest.mark.parametrize("name", ["InvalidConnector", "AbstractConnector"])
+def test_entry_point_must_provide_protocol(installed_protocol, name):
+    with pytest.raises(TypeError, match="concrete KvConnectorProtocol subclass"):
+        make_kv_connector_protocol(_config(name))
+
+
+def test_duplicate_protocol_entry_points(installed_protocol, tmp_path):
+    duplicate = tmp_path / "second-1.0.dist-info"
+    duplicate.mkdir()
+    (duplicate / "entry_points.txt").write_text(
+        "[dynamo.vllm.kv_connector_protocols]\nTestConnector = another:Protocol\n"
+    )
+    cfg = _config("TestConnector")
+    for resolve in (make_kv_connector_protocol, protocols.bootstrap_handoff_supported):
+        with pytest.raises(
+            ValueError, match="Multiple .* entry points named 'TestConnector'"
+        ):
+            resolve(cfg)
+
+
+def test_wrapper_rejects_ambiguous_installed_transport(installed_protocol):
+    cfg = _config(
+        "PdConnector",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "TestConnector"},
+                {"kv_connector": "NixlConnector"},
+            ]
+        },
+    )
+    with pytest.raises(ValueError, match="multiple PD-capable sub-connectors"):
+        make_kv_connector_protocol(cfg)
+
+
+@pytest.mark.parametrize("name", [None, *KV_CONNECTOR_PROTOCOLS, "Unknown"])
+def test_connectors_without_bootstrap_capability(name):
+    assert not protocols.bootstrap_handoff_supported(_config(name))
+
+
+@pytest.mark.parametrize("wrapper", ["MultiConnector", "PdConnector"])
+def test_unknown_wrapper_child_has_no_bootstrap_capability(wrapper):
+    cfg = _config(
+        wrapper, kv_connector_extra_config={"connectors": [{"kv_connector": "Unknown"}]}
+    )
+    assert not protocols.bootstrap_handoff_supported(cfg)
 
 
 # ---------------------------------------------------------------------------
