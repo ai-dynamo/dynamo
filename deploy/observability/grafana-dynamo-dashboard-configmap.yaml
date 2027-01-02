@@ -1417,7 +1417,7 @@ data:
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "Frontend input sequence length distribution. Shows prompt-size percentiles and average input tokens per request.",
+          "description": "Frontend input sequence length distribution. Shows percentiles and the average of total input tokens per request.",
           "fieldConfig": {
             "defaults": {
               "color": {

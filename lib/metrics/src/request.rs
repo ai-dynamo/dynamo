@@ -614,6 +614,11 @@ impl RequestMetrics {
         self.update_input_tokens(|known| known.max(tokens as u64));
     }
 
+    /// The request's known prompt size, summed over the prompts of a batched completion.
+    fn known_input_tokens(&self) -> usize {
+        (self.state.load(Relaxed) & INPUT_TOKENS) as usize
+    }
+
     fn update_input_tokens(&self, input_tokens: impl Fn(u64) -> u64) {
         let mut added = 0;
         let Ok(previous) = self.state.fetch_update(Relaxed, Relaxed, |state| {
@@ -902,7 +907,11 @@ pub struct ResponseMetricCollector {
     // we track the last response time so that ITL for the newly returned tokens can
     // be computed.
     last_response_time: Option<Duration>,
+    // Latest cumulative output count reported by a response stream.
     osl: usize,
+    // Output tokens summed over every chunk. A multi-prompt completion merges one stream
+    // per prompt, so `osl` alone covers only the stream that reported last.
+    output_tokens: usize,
     isl: usize,
     ttft_ms: Option<f64>,
     itl_sum_secs: f64,
@@ -2294,6 +2303,7 @@ impl ResponseMetricCollector {
             last_response_time: None,
             start_time: Instant::now(),
             osl: 0,
+            output_tokens: 0,
             isl: 0,
             ttft_ms: None,
             itl_sum_secs: 0.0,
@@ -2395,6 +2405,12 @@ impl ResponseMetricCollector {
         self.osl = osl;
     }
 
+    /// Count output tokens whose chunk never reaches the client, for example because their
+    /// text is not decodable yet. They add to the output length but not to the latencies.
+    pub fn observe_withheld_tokens(&mut self, num_tokens: usize) {
+        self.output_tokens = self.output_tokens.saturating_add(num_tokens);
+    }
+
     /// Check if this will be the first token (before calling observe_response)
     pub fn is_first_token(&self) -> bool {
         self.is_first_token
@@ -2486,8 +2502,10 @@ impl ResponseMetricCollector {
             return;
         }
 
-        // Store ISL for span recording on drop
-        self.isl = isl;
+        self.output_tokens = self.output_tokens.saturating_add(num_tokens);
+        // `isl` is one prompt's length. The request knows the sum over a batch, and every
+        // prompt is tokenized by the first output token.
+        self.isl = self.request.known_input_tokens().max(isl);
 
         if self.is_first_token {
             // NOTE: when there are multiple tokens in the first response,
@@ -2528,7 +2546,7 @@ impl ResponseMetricCollector {
 
             // Publish ISL
             // TODO: publish ISL as soon as the tokenization process completes
-            self.input_sequence_length.observe(isl as f64);
+            self.input_sequence_length.observe(self.isl as f64);
         }
 
         let current_duration = self.start_time.elapsed();
@@ -2602,18 +2620,19 @@ impl Drop for ResponseMetricCollector {
         // failed/cancelled requests would corrupt histogram averages (sum/count)
         // and percentiles. Failures are already tracked by requests_total with
         // status and error_type labels.
-        if self.osl > 0 {
+        let osl = self.osl.max(self.output_tokens);
+        if osl > 0 {
             self.metrics
                 .output_sequence_length
                 .with_label_values(&[&self.model])
-                .observe(self.osl as f64);
+                .observe(osl as f64);
         }
 
         // Record request summary on the enclosing span.
         // InflightGuard::Drop and on_response logs will inherit these.
         let span = tracing::Span::current();
         span.record("input_tokens", self.isl as u32);
-        span.record("output_tokens", self.osl as u32);
+        span.record("output_tokens", osl as u32);
         // Only record once observed, so requests that never carried a metrics
         // annotation (e.g. errored before the first chunk) don't stamp a false zero.
         if self.multimodal_counts_observed {
@@ -3436,6 +3455,54 @@ mod tests {
 
         drop(collector);
         assert_eq!(global.get_sample_count(), 1);
+    }
+
+    #[test]
+    fn multi_prompt_request_records_total_sequence_lengths() {
+        // One /v1/completions request can carry several prompts. Their streams are merged
+        // into one collector, each with its own prompt length and cumulative output count.
+        let metrics = Arc::new(Metrics::new());
+        let model = "multi-prompt-model";
+        let inflight =
+            metrics
+                .clone()
+                .create_inflight_guard(model, Endpoint::Completions, false, "");
+        for prompt_tokens in [1, 500] {
+            inflight.request_metrics().add_input_tokens(prompt_tokens);
+        }
+
+        let mut collector = inflight.response_collector();
+        for (prompt_tokens, output_tokens, chunk_tokens) in
+            [(1, 2, 2), (500, 3, 3), (1, 6, 4), (500, 4, 1)]
+        {
+            collector.observe_current_osl(output_tokens);
+            collector.observe_response(prompt_tokens, chunk_tokens);
+        }
+        drop(collector);
+
+        let isl = metrics.input_sequence_length.with_label_values(&[model]);
+        assert_eq!(isl.get_sample_count(), 1);
+        assert_eq!(isl.get_sample_sum(), 501.0);
+
+        let osl = metrics.output_sequence_length.with_label_values(&[model]);
+        assert_eq!(osl.get_sample_count(), 1);
+        assert_eq!(osl.get_sample_sum(), 10.0);
+    }
+
+    #[test]
+    fn span_input_length_follows_a_later_correction() {
+        let metrics = Arc::new(Metrics::new());
+        let model = "corrected-model";
+        let inflight =
+            metrics
+                .clone()
+                .create_inflight_guard(model, Endpoint::Completions, false, "");
+
+        let mut collector = inflight.response_collector();
+        collector.observe_response(5, 1);
+        collector.observe_response(9, 1);
+
+        assert_eq!(collector.isl, 9);
     }
 
     #[test]
