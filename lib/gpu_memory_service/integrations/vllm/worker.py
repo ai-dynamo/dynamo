@@ -43,6 +43,7 @@ from gpu_memory_service.integrations.common.utils import (
 )
 from gpu_memory_service.integrations.vllm.model_loader import (
     abort_pending_gms_write,
+    check_gms_supported,
     get_imported_weights_bytes,
     get_mx_load_context,
     has_pending_gms_write,
@@ -165,6 +166,11 @@ class GMSWorker(_BaseWorker):
         so that MemorySnapshot.measure can query committed bytes.
         """
         from vllm.platforms import current_platform
+
+        # Refuse an unsupported configuration before connecting: a read-only
+        # connect waits for a published layout, so the loader's own check
+        # would never be reached.
+        check_gms_supported(self.vllm_config)
 
         # Set CUDA device first. Do not mutate self.local_rank here; the parent
         # Worker will apply the same DP adjustment during super().init_device().
