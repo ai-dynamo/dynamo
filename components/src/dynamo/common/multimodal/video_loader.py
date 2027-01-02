@@ -44,6 +44,7 @@ from dynamo.common.multimodal.nvdec_decoder import (
     probe_video_codec,
     should_use_nvdec,
 )
+from dynamo.common.resource_errors import is_host_resource_error, nvdec_error_for_retry
 from dynamo.common.utils.runtime import run_async
 
 from dynamo.common.http.media_reference import max_media_bytes  # isort: skip
@@ -88,7 +89,9 @@ def _cv2_lacks_video_backend() -> bool:
         import cv2
     except ImportError:
         return False
-    except Exception:  # noqa: BLE001 - a broken import has no usable video backend
+    except Exception as exc:  # noqa: BLE001 - detect broken OpenCV installs
+        if is_host_resource_error(exc):
+            raise
         return True
     build_info = cv2.getBuildInformation()
     return not any(
@@ -232,39 +235,42 @@ class VideoLoader:
         or for every clip when ``DYN_DISABLE_NVDEC=1``.
         """
         codec = probe_video_codec(content)
-        if should_use_nvdec(codec):
-            try:
+        nvdec_resource_error: Exception | None = None
+        try:
+            if should_use_nvdec(codec):
                 return await asyncio.to_thread(
                     decode_video_nvdec,
                     content,
                     **self._extract_nvdec_args(media_io),
                 )
-            except Exception as exc:  # noqa: BLE001 - fall back to software decode
-                logger.warning(
-                    "NVDEC decode failed for a %s clip (%s); using software decode",
-                    codec,
-                    exc,
-                )
+        except Exception as exc:  # noqa: BLE001 - fall back to software decode
+            nvdec_resource_error = nvdec_error_for_retry(exc)
+            # A buffered log record must not retain the exception's traceback.
+            logger.warning(
+                "NVDEC decode failed for a %s clip (%s); using software decode",
+                codec,
+                str(exc),
+            )
         try:
-            return await asyncio.to_thread(media_io.load_bytes, content)
-        except ImportError as exc:
-            if not _attributable_to_cv2(exc):
+            result = await asyncio.to_thread(media_io.load_bytes, content)
+        except Exception as exc:
+            if is_host_resource_error(exc):
                 raise
-            if _is_non_video(content, codec):
-                raise _unsupported_video_input(source_url, exc) from exc
-            raise video_decoder_missing(
-                "vllm", "opencv-python-headless", "cv2", codec, cause=str(exc)
-            ) from exc
-        except (OSError, SystemError, ValueError) as exc:
+            if nvdec_resource_error is not None:
+                # Keep invalid-input or missing-decoder errors from masking exhaustion.
+                raise nvdec_resource_error from exc
+            if not isinstance(exc, (ImportError, OSError, SystemError, ValueError)):
+                raise
             if not _attributable_to_cv2(exc, media_io):
                 raise
+            import_failed = isinstance(exc, ImportError)
             # A failed open is "this is not a video" even when a backend exists.
             # A known container still gets install guidance below.
             if _is_non_video(content, codec) and (
-                _is_failed_open(exc) or _cv2_lacks_video_backend()
+                import_failed or _is_failed_open(exc) or _cv2_lacks_video_backend()
             ):
                 raise _unsupported_video_input(source_url, exc) from exc
-            if not _cv2_lacks_video_backend():
+            if not import_failed and not _cv2_lacks_video_backend():
                 raise
             raise video_decoder_missing(
                 "vllm",
@@ -273,6 +279,13 @@ class VideoLoader:
                 codec,
                 cause=str(exc),
             ) from exc
+        else:
+            if nvdec_resource_error is not None and result[0].size == 0:
+                raise nvdec_resource_error
+            return result
+        finally:
+            # The traceback keeps the clip alive even if the retry is cancelled.
+            del nvdec_resource_error
 
     def _extract_nvdec_args(self, media_io: Any) -> dict[str, Any]:
         num_frames = getattr(media_io, "num_frames", self._num_frames)
@@ -331,6 +344,8 @@ class VideoLoader:
             )
             raise
         except Exception as exc:
+            if is_host_resource_error(exc):
+                raise
             # Bound the URL like the branches above: a signed URL (GCS, S3,
             # Azure SAS) is a bearer credential, and its signature must reach
             # neither the log nor the client's error body.
@@ -449,23 +464,40 @@ class VideoLoader:
                 metadata = item[DECODED_VARIANT_KEY]
                 video_futures.append(self._load_decoded_video(metadata))
 
-        results = await asyncio.gather(*video_futures, return_exceptions=True)
+        outcome = self._collect_video_results(
+            video_mm_items, await asyncio.gather(*video_futures, return_exceptions=True)
+        )
+        if isinstance(outcome, BaseException):
+            # Raise outside the collector to keep decoded results out of the traceback.
+            try:
+                raise outcome
+            finally:
+                del outcome
+        return outcome
+
+    @staticmethod
+    def _collect_video_results(
+        video_mm_items: List[Dict[str, Any]],
+        results: list[tuple[np.ndarray, Dict[str, Any]] | BaseException],
+    ) -> list[tuple[np.ndarray, Dict[str, Any]]] | BaseException:
         loaded_videos: list[tuple[np.ndarray, Dict[str, Any]]] = []
         collective_exceptions: list[str] = []
         status_error: HttpStatusError | None = None
         url_error: UrlValidationError | None = None
         decoder_error: MissingMediaDecoderError | None = None
         value_error: ValueError | None = None
+        resource_error: BaseException | None = None
         for media_item, result in zip(video_mm_items, results):
             if isinstance(result, BaseException):
                 if isinstance(result, asyncio.CancelledError):
-                    raise result
+                    return result
                 source = describe_media_source(
                     media_item.get(URL_VARIANT_KEY, "decoded")
                 )
-                logger.error("Failed to load video from %s: %s", source, result)
+                message = str(result)
+                logger.error("Failed to load video from %s: %s", source, message)
                 collective_exceptions.append(
-                    f"Failed to load video from {source}: {result}\n"
+                    f"Failed to load video from {source}: {message}\n"
                 )
                 if status_error is None and isinstance(result, HttpStatusError):
                     status_error = result
@@ -477,25 +509,30 @@ class VideoLoader:
                     decoder_error = result
                 elif value_error is None and isinstance(result, ValueError):
                     value_error = result
+                elif resource_error is None and is_host_resource_error(result):
+                    resource_error = result
                 continue
             frames, metadata = result
             loaded_videos.append((np.ascontiguousarray(frames), metadata))
 
         if status_error is not None:
-            raise status_error
+            return status_error
         if url_error is not None:
-            raise url_error
+            return url_error
 
         if decoder_error is not None:
             # Keep the actionable type: the generic aggregate below would erase
             # it, and a missing decoder is deployment configuration handlers
             # must be able to distinguish from a bad request.
-            raise decoder_error
+            return decoder_error
 
         if value_error is not None:
-            raise value_error
+            return value_error
+
+        if resource_error is not None:
+            return resource_error
 
         if collective_exceptions:
-            raise Exception("".join(collective_exceptions))
+            return Exception("".join(collective_exceptions))
 
         return loaded_videos

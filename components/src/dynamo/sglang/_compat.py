@@ -38,6 +38,7 @@ from sglang.srt.disaggregation.kv_events import BlockStored
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 
+from dynamo.common.resource_errors import raise_video_resource_error
 from dynamo.llm.exceptions import InvalidArgument
 
 try:
@@ -298,37 +299,20 @@ def add_sglang_cli_compat(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def get_mm_encoder_class() -> type[Any]:
-    """Load MMEncoder from the supported SGLang package layout.
-
-    Keep this import deferred because the encoder module imports compiled CUDA
-    operators and this compatibility module is also collected on CPU-only CI
-    hosts.
-    """
+def get_mm_encoder_bindings() -> tuple[type[Any], ModuleType]:
+    """Load MMEncoder and its video bindings together, deferring CUDA imports."""
     try:
         from sglang.srt.disaggregation.encoder.server import MMEncoder
     except ImportError:
         # Fallback for XPU SGLang 0.5.11.
         # Remove when the XPU pin is upgraded to 0.5.19+.
-        from sglang.srt.disaggregation.encode_server import MMEncoder
+        legacy = importlib.import_module("sglang.srt.disaggregation.encode_server")
+        return legacy.MMEncoder, legacy
 
-    return MMEncoder
-
-
-def get_encoder_preprocessor_modules() -> tuple[ModuleType, ...]:
-    """Return importable encoder modules that bind video preprocessing APIs."""
-    modules: list[ModuleType] = []
-    for module_path in (
-        "sglang.srt.disaggregation.encoder.preprocessor",
-        # Fallback for XPU SGLang 0.5.11.
-        # Remove when the XPU pin is upgraded to 0.5.19+.
-        "sglang.srt.disaggregation.encode_server",
-    ):
-        try:
-            modules.append(importlib.import_module(module_path))
-        except (ImportError, OSError):
-            continue
-    return tuple(modules)
+    preprocessor = importlib.import_module(
+        "sglang.srt.disaggregation.encoder.preprocessor"
+    )
+    return MMEncoder, preprocessor
 
 
 async def mm_encode(
@@ -336,28 +320,35 @@ async def mm_encode(
 ) -> tuple[Any, Any, dict[str, Any]]:
     """Encode media across the supported SGLang MMEncoder APIs."""
     legacy_encode = getattr(encoder, "_encode", None)
-    if callable(legacy_encode):
-        # Fallback for XPU SGLang 0.5.11.
-        # Remove when the XPU pin is upgraded to 0.5.19+.
-        return await legacy_encode(media_inputs, modality)
-
     prepare = getattr(encoder, "_prepare_encode_context", None)
     compute = getattr(encoder, "_compute_embedding", None)
-    if not callable(prepare) or not callable(compute):
+    if not callable(legacy_encode) and not (callable(prepare) and callable(compute)):
         raise RuntimeError("SGLang MMEncoder does not expose an encode API")
 
-    request = {
-        "req_id": f"dynamo-direct-{uuid.uuid4()}",
-        "num_parts": 1,
-        "part_idx": 0,
-        "mm_items": media_inputs,
-        "hashes": None,
-    }
-    encode_context = await prepare(
-        [request],
-        modality,
-        use_global_cache=False,
-    )
+    try:
+        if callable(legacy_encode):
+            # XPU SGLang 0.5.11 has a single combined decode/encode call.
+            # Remove when the XPU pin is upgraded to 0.5.19+.
+            return await legacy_encode(media_inputs, modality)
+
+        request = {
+            "req_id": f"dynamo-direct-{uuid.uuid4()}",
+            "num_parts": 1,
+            "part_idx": 0,
+            "mm_items": media_inputs,
+            "hashes": None,
+        }
+        encode_context = await prepare(
+            [request],
+            modality,
+            use_global_cache=False,
+        )
+    except Exception as exc:
+        if getattr(modality, "name", modality) == "VIDEO":
+            raise_video_resource_error(exc)
+        raise
+
+    # Software decoding succeeded. An embedding failure has its own cause.
     embeddings = await compute(encode_context, keep_on_gpu=False)
     if embeddings is None:
         raise RuntimeError("SGLang MMEncoder returned no embeddings")
@@ -868,8 +859,7 @@ __all__ = [
     "cache_salt_kwargs",
     "diffusers_text_encoder_precision_kwargs",
     "filter_supported_async_generate_kwargs",
-    "get_encoder_preprocessor_modules",
-    "get_mm_encoder_class",
+    "get_mm_encoder_bindings",
     "get_sglang_model_config",
     "get_tokenizer_worker_class",
     "import_qwen_vl_media_module",

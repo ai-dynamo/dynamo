@@ -40,6 +40,7 @@ import warnings
 
 import numpy as np
 
+from dynamo.common.resource_errors import is_host_resource_error
 from dynamo.common.utils.env import env_bool
 
 logger = logging.getLogger(__name__)
@@ -125,6 +126,9 @@ def nvdec_available() -> bool:
             warnings.simplefilter("ignore")
             import PyNvVideoCodec  # noqa: F401
     except Exception as exc:  # noqa: BLE001
+        # Let the next request retry instead of caching a transient failure.
+        if is_host_resource_error(exc):
+            raise
         # Two very different situations reach here, and they need different
         # log levels. The wheel being absent is normal on CPU-only images, so
         # it stays at debug. The wheel being *installed* but unimportable is a
@@ -174,8 +178,14 @@ def _frame_to_rgb_hwc(frame) -> np.ndarray:
 
     try:
         tensor = torch.from_dlpack(frame)
-    except Exception:  # noqa: BLE001 - fall back to the CUDA-array-interface path
-        tensor = torch.as_tensor(frame, device="cuda")
+    except Exception as dlpack_exc:  # noqa: BLE001 - try the CUDA array interface
+        try:
+            tensor = torch.as_tensor(frame, device="cuda")
+        except Exception as exc:
+            # A format error on the second path must not hide host exhaustion.
+            if is_host_resource_error(dlpack_exc) and not is_host_resource_error(exc):
+                raise dlpack_exc from exc
+            raise
     arr = tensor.cpu().numpy()
     if arr.dtype != np.uint8:
         arr = arr.astype(np.uint8)
