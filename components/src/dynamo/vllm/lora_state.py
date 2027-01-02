@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import threading
-import weakref
 
 from vllm.lora.request import LoRARequest
 
+from dynamo.common.lora.locks import NamedLockRegistry
 from dynamo.common.lora.manager import LoRAInfo
 from dynamo.llm.exceptions import InvalidArgument
 
@@ -18,12 +17,7 @@ class LoRAState:
         # name -> LoRAInfo(id, path)
         self.loaded_loras: dict[str, LoRAInfo] = {}
         # Per-LoRA lock to serialize concurrent load/unload operations.
-        # Weak values ensure lock entries are reclaimed once no coroutine keeps
-        # a strong reference to that lock (held, queued, or local variable).
-        self.lora_load_locks: weakref.WeakValueDictionary[
-            str, asyncio.Lock
-        ] = weakref.WeakValueDictionary()
-        self.lora_load_locks_guard = threading.Lock()
+        self.lora_load_locks = NamedLockRegistry()
         self.active_requests: dict[str, int] = {}
         self.request_drained: dict[str, asyncio.Event] = {}
         # Drain events of running requests whose adapter path was replaced in place.
@@ -69,19 +63,8 @@ class LoRAState:
         return None
 
     def get_lock(self, lora_name: str) -> asyncio.Lock:
-        """Get/create per-LoRA lock without eagerly allocating locks.
-
-        Lock objects are shared per adapter name while in active use, then
-        automatically reclaimed when no task still references them. This bounds
-        memory for long-lived workers that churn through many distinct adapter
-        names, while preserving per-name serialization for concurrent operations.
-        """
-        with self.lora_load_locks_guard:
-            lock = self.lora_load_locks.get(lora_name)
-            if lock is None:
-                lock = asyncio.Lock()
-                self.lora_load_locks[lora_name] = lock
-            return lock
+        """Get or create the per-LoRA lock."""
+        return self.lora_load_locks.get(lora_name)
 
     def begin_request(self, lora_name: str) -> None:
         """Track a request; every call must be paired with ``end_request``."""
