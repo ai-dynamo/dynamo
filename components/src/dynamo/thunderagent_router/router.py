@@ -452,6 +452,12 @@ class ThunderAgentScheduler:
         )
         return int(program.token_total * (2.0 ** (-(idle / tau))))
 
+    def _resume_required_tokens(self, program: Program) -> int:
+        return (
+            max(self._program_tokens(program), program.token_total)
+            + self._cfg.buffer_per_program
+        )
+
     def _replica_usage_locked(
         self, capacities: dict[ReplicaKey, int]
     ) -> dict[ReplicaKey, _ReplicaUsage]:
@@ -668,7 +674,12 @@ class ThunderAgentScheduler:
                 return 0
             return 2
 
-        paused_programs.sort(key=lambda p: (group_key(p), p.token_total))
+        paused_programs.sort(
+            key=lambda p: (
+                group_key(p),
+                self._resume_required_tokens(p),
+            )
+        )
 
         resume_ceiling = max(
             0.0, self._cfg.pause_threshold - self._cfg.resume_hysteresis
@@ -684,42 +695,58 @@ class ThunderAgentScheduler:
 
         backend_caps.sort(key=lambda x: -x[1])
 
+        largest_room = backend_caps[0][1]
         total_capacity = sum(r for _, r in backend_caps)
-        resumable_programs: list[Program] = []
+        resumable_programs: list[tuple[Program, int]] = []
+        deferred_programs: list[tuple[Program, int]] = []
         cumulative = 0
         for program in paused_programs:
-            required = program.token_total + buffer
+            required = self._resume_required_tokens(program)
+            if required > largest_room:
+                continue
             if cumulative + required <= total_capacity:
-                resumable_programs.append(program)
+                resumable_programs.append((program, required))
                 cumulative += required
+            else:
+                deferred_programs.append((program, required))
 
         if not resumable_programs:
             return
 
-        resumable_programs.sort(key=lambda p: -p.token_total)
-        min_required = min(p.token_total for p in resumable_programs) + buffer
+        resumable_programs.sort(key=lambda item: -item[1])
+        min_required = min(required for _, required in resumable_programs)
 
-        resumed_this_tick = 0
-        for program in resumable_programs:
+        def try_place(program: Program, required: int) -> bool:
             if not backend_caps:
-                break
+                return False
             replica, remaining = backend_caps[0]
-            if min_required > remaining:
-                break
-            required = program.token_total + buffer
             if required > remaining:
-                continue
-            self._resume_program(program, replica)
+                return False
+            booked_charge = self._resume_program(program, replica)
             entry = usage[replica]
             entry.programs.append(program)
-            entry.used += self._program_tokens(program) + buffer
-            resumed_this_tick += 1
+            entry.used += booked_charge
             updated_remaining = remaining - required
             if updated_remaining > buffer:
                 backend_caps[0] = (replica, updated_remaining)
                 backend_caps.sort(key=lambda x: -x[1])
             else:
                 backend_caps.pop(0)
+            return True
+
+        resumed_this_tick = 0
+        for program, required in resumable_programs:
+            if not backend_caps or min_required > backend_caps[0][1]:
+                break
+            if try_place(program, required):
+                resumed_this_tick += 1
+
+        if resumed_this_tick < len(resumable_programs) and backend_caps:
+            for program, required in deferred_programs:
+                if not backend_caps:
+                    break
+                if try_place(program, required):
+                    resumed_this_tick += 1
 
         if resumed_this_tick:
             logger.info(
@@ -730,10 +757,10 @@ class ThunderAgentScheduler:
 
     def _resume_program(
         self, program: Program, target_replica: Optional[ReplicaKey]
-    ) -> None:
+    ) -> int:
         # Caller holds self._lock.
         if program.lifecycle != ProgramLifecycle.PAUSED:
-            return
+            return 0
         program.lifecycle = ProgramLifecycle.ACTIVE
         program.assigned_replica = target_replica
         if target_replica is not None:
@@ -753,6 +780,7 @@ class ThunderAgentScheduler:
             program.token_total,
             len(self._table.paused),
         )
+        return self._program_tokens(program) + self._cfg.buffer_per_program
 
     def _worker_snapshot_locked(
         self, usage: dict[ReplicaKey, _ReplicaUsage]
