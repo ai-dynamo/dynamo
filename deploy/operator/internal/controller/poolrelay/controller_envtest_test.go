@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -316,6 +317,26 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 	if err := apiClient.Create(ctx, invalidRelay); !apierrors.IsInvalid(err) {
 		t.Fatalf("expected invalid cluster ID to be rejected, got %v", err)
 	}
+	t.Log("Admit a Relay name only when its <name>-pool-relay Service name is a DNS-1035 label")
+	for _, name := range []string{
+		strings.Repeat("a", 51), // 62-character Service name
+		strings.Repeat("a", 52), // 63-character Service name
+		strings.Repeat("a", 53), // 64-character Service name
+		"qwen3-vl-30b-vllm-aggregated-production-us-east-1-canary",
+		"1-relay",
+	} {
+		candidate := relay.DeepCopy()
+		candidate.Name = name
+		err := apiClient.Create(ctx, candidate, client.DryRunAll)
+		serviceName := multicluster.PoolRelayServiceName(name)
+		if problems := validation.IsDNS1035Label(serviceName); len(problems) == 0 && err != nil {
+			t.Errorf("expected Relay %q with Service name %q to be admitted, got %v", name, serviceName, err)
+		} else if len(problems) > 0 && !apierrors.IsInvalid(err) {
+			t.Errorf("expected Relay %q with %d-character Service name %q to be rejected, got %v",
+				name, len(serviceName), serviceName, err)
+		}
+	}
+
 	t.Log("The API server applies the globalDiscovery rules: a region in the label-value format, and URLs without user information")
 	for _, tc := range []struct {
 		globalDiscovery v1alpha1.DynamoPoolRelayGlobalDiscovery
