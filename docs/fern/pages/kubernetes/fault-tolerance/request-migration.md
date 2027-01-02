@@ -96,7 +96,7 @@ A rising `max_seq_len_exceeded` counter means your limit may be too low for the 
 
 ## Known Limitations
 
-Migration is silently skipped for two request types even when `--migration-limit` is greater than 0. Know these before relying on it:
+Migration is limited for two request types even when `--migration-limit` is greater than 0: it's skipped for `n > 1` requests, and it stops for guided-decoding requests once they've generated a token. Know these before relying on it:
 
 ### Multiple Choices (`n > 1`)
 
@@ -104,7 +104,7 @@ Request migration is **not supported** for OpenAI-compatible requests that ask f
 
 ### Guided Decoding (Structured Output)
 
-Request migration is **not supported** for requests that use guided decoding (structured output / JSON schema). When a worker fails mid-stream, the error is propagated to the client instead of migrating. Inference backends initialize the guided-decoding finite state machine (FSM) fresh for every request and advance it only on newly-generated tokens; a migrated worker replays prior tokens as context but starts the FSM from the schema root, and that mismatch produces corrupted output (typically duplicated or nested JSON). This applies equally to all backends (vLLM, SGLang, TRT-LLM).
+Guided-decoding requests (structured output / JSON schema) migrate only before their first token. A worker that fails before any token has been generated — for example, an unreachable dead worker — is replaced just like for any other request. Once a token has been delivered, migration stops and a worker failure is propagated to the client instead. Inference backends initialize the guided-decoding finite state machine (FSM) fresh for every request and advance it only on newly-generated tokens; a migrated worker replays prior tokens as context but starts the FSM from the schema root, and that mismatch produces corrupted output (typically duplicated or nested JSON). This applies equally to all backends (vLLM, SGLang, TRT-LLM).
 
 ## Benefits
 
