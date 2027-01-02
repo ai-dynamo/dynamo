@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Conversion between Dynamo's `PreprocessedRequest` / `LLMEngineOutput` and
@@ -17,6 +17,7 @@ use tonic_v14 as tonic;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use dynamo_backend_common::error::backend_error;
 use dynamo_backend_common::{
     BackendError, CompletionUsage, DynamoError, ErrorType, FinishReason, LLMEngineOutput,
     PrefillResult, PreprocessedRequest, PromptTokensDetails, StopReason, usage,
@@ -244,7 +245,8 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
         ));
     }
     if request.bootstrap_info.is_some() {
-        return Err(invalid_argument(
+        return Err(backend_error(
+            BackendError::Unknown,
             "a bootstrap handoff is not supported by the LPX sidecar; it consumes vLLM NIXL \
              handoffs only",
         ));

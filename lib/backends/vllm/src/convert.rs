@@ -1377,7 +1377,7 @@ fn validate_request(
         ));
     }
     if request.bootstrap_info.is_some() {
-        return Err(client::invalid_argument(
+        return Err(client::protocol_error(
             "Dynamo bootstrap handoff is not supported by the vLLM sidecar",
         ));
     }

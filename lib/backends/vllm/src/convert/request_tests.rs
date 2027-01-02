@@ -1475,3 +1475,22 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
         text.encode_to_vec()
     );
 }
+
+#[test]
+fn bootstrap_handoff_is_a_server_error() {
+    let mut request = request();
+    request.bootstrap_info = Some(dynamo_backend_common::BootstrapInfo {
+        bootstrap_host: "prefill".into(),
+        bootstrap_port: 5000,
+        bootstrap_room: 7,
+        handoff_id: None,
+    });
+    let error = build_generate_request(
+        request,
+        "incompatible-bootstrap".into(),
+        DisaggregationMode::Aggregated,
+    )
+    .expect_err("vLLM requires a NIXL handoff");
+    assert_eq!(error.error_type(), ErrorType::Backend(BackendError::Unknown));
+    assert!(error.to_string().contains("bootstrap handoff"));
+}

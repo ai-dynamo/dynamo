@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Request and response conversion, and the error mapping.
@@ -169,10 +169,6 @@ fn unsupported_requests_are_rejected_before_dispatch() {
             "multimodal",
         ),
         (|r| r.encoder_result = Some(json!({})), "multimodal"),
-        (
-            |r| r.bootstrap_info = Some(bootstrap()),
-            "bootstrap handoff",
-        ),
         (
             |r| r.sampling_options.best_of = Some(2),
             "best_of must be 1",
@@ -742,4 +738,13 @@ fn in_band_errors_map_by_code_and_retryability() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn bootstrap_handoff_is_a_server_error() {
+    let mut request = request();
+    request.bootstrap_info = Some(bootstrap());
+    let error = build(&request).expect_err("LPX requires a vLLM NIXL handoff");
+    assert_backend(&error, BackendError::Unknown);
+    assert!(error.to_string().contains("bootstrap handoff"));
 }
