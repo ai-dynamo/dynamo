@@ -1916,7 +1916,8 @@ impl Endpoint {
         })
     }
 
-    #[pyo3(signature = (generator, graceful_shutdown = true, metrics_labels = None, health_check_payload = None, *, track_response_completion = false))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (generator, graceful_shutdown = true, metrics_labels = None, health_check_payload = None, *, track_response_completion = false, health_check_on_completion_only = false))]
     fn serve_endpoint<'p>(
         &self,
         py: Python<'p>,
@@ -1925,6 +1926,7 @@ impl Endpoint {
         metrics_labels: Option<Vec<(String, String)>>,
         health_check_payload: Option<&Bound<'p, PyDict>>,
         track_response_completion: bool,
+        health_check_on_completion_only: bool,
     ) -> PyResult<Bound<'p, PyAny>> {
         // The network engines read the role per request, so one recorded later
         // by `register_model` takes effect from then on, through the gate of
@@ -2019,11 +2021,13 @@ impl Endpoint {
             ));
         }
 
-        let endpoint = if track_response_completion {
-            self.inner.clone().track_response_completion()
-        } else {
-            self.inner.clone()
-        };
+        let mut endpoint = self.inner.clone();
+        if track_response_completion {
+            endpoint = endpoint.track_response_completion();
+        }
+        if health_check_on_completion_only {
+            endpoint = endpoint.health_check_on_completion_only();
+        }
         let mut builder = endpoint
             .endpoint_builder()
             .metrics_labels(metrics_labels)
