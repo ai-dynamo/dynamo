@@ -6,6 +6,7 @@ import logging
 from typing import Awaitable, Callable
 
 import sglang as sgl
+from sglang.srt.managers.io_struct import CheckWeightsReqInput
 
 from dynamo import prometheus_names
 from dynamo.common.constants import DisaggregationMode
@@ -20,6 +21,7 @@ from dynamo.llm import (
 from dynamo.runtime import DistributedRuntime
 from dynamo.sglang._compat import publish_server_args
 from dynamo.sglang.args import Config
+from dynamo.sglang.engine_routes import register_weights_checker_route
 from dynamo.sglang.health_check import (
     SglangDisaggHealthCheckPayload,
     SglangHealthCheckPayload,
@@ -196,6 +198,9 @@ async def init_multimodal_worker(
         readiness_needs = [[WorkerType.Encode]]
 
     register_model_taint_route(runtime, generate_endpoint)
+    register_weights_checker_route(
+        runtime, engine.tokenizer_manager, CheckWeightsReqInput
+    )
     try:
         await asyncio.gather(
             generate_endpoint.serve_endpoint(
@@ -251,6 +256,9 @@ async def init_multimodal_prefill_worker(
     health_check_payload = SglangPrefillHealthCheckPayload(engine).to_dict()
 
     register_model_taint_route(runtime, generate_endpoint)
+    register_weights_checker_route(
+        runtime, engine.tokenizer_manager, CheckWeightsReqInput
+    )
     # No OpenAI surface (ModelType.Empty): internal prefill worker, reached via
     # the decode worker / prefill router, never by the frontend. Registers a
     # topology card so the serving-readiness gate counts it.

@@ -242,6 +242,9 @@ def _register_routes(handler):
     registered = {}
 
     class _Runtime:
+        def system_status_server_url(self):
+            return None
+
         def register_engine_route(self, path, route_handler):
             registered[path] = route_handler
 

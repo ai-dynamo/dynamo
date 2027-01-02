@@ -6,12 +6,14 @@ import logging
 from typing import Awaitable, Callable
 
 import sglang as sgl
+from sglang.srt.managers.io_struct import CheckWeightsReqInput
 
 from dynamo.common.model_taints import register_model_taint_route
 from dynamo.common.utils.prometheus import register_engine_metrics_callback
 from dynamo.llm import ModelInput, ModelType, WorkerType
 from dynamo.runtime import DistributedRuntime
 from dynamo.sglang.args import Config
+from dynamo.sglang.engine_routes import register_weights_checker_route
 from dynamo.sglang.health_check import (
     SglangEmbeddingHealthCheckPayload,
     SglangRerankHealthCheckPayload,
@@ -112,6 +114,9 @@ async def _init_pooling(
                 use_text_input=dynamo_args.use_sglang_tokenizer,
             ).to_dict()
         register_model_taint_route(runtime, generate_endpoint)
+        register_weights_checker_route(
+            runtime, engine.tokenizer_manager, CheckWeightsReqInput
+        )
         await asyncio.gather(
             generate_endpoint.serve_endpoint(
                 handler.generate,

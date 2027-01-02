@@ -1768,11 +1768,13 @@ impl DistributedRuntime {
     /// Register a status-aware handler at `/engine/{name}` on the system listener.
     /// Single-segment names also handle paths below that prefix.
     /// The callback receives `{method, path, body}` and returns `{status, body}`.
+    #[pyo3(signature = (name, callback, *, bearer_token=None))]
     fn register_engine_http_handler(
         &self,
         py: Python<'_>,
         name: String,
         callback: Py<PyAny>,
+        bearer_token: Option<&str>,
     ) -> PyResult<()> {
         if self.inner.system_status_server_info().is_none() {
             return Err(to_pyerr("control handlers require DYN_SYSTEM_PORT"));
@@ -1795,10 +1797,12 @@ impl DistributedRuntime {
                 })
             })
         });
-        self.inner
-            .engine_routes()
-            .register_http(name, handler)
-            .map_err(to_pyerr)
+        let routes = self.inner.engine_routes();
+        match bearer_token {
+            Some(token) => routes.register_http_with_bearer_token(name, token, handler),
+            None => routes.register_http(name, handler),
+        }
+        .map_err(to_pyerr)
     }
 
     fn unregister_engine_http_handler(&self, name: &str) {
@@ -1878,7 +1882,8 @@ impl DistributedRuntime {
 
         self.inner
             .engine_routes()
-            .register(&route_name, rust_callback);
+            .try_register(&route_name, rust_callback)
+            .map_err(to_pyerr)?;
         tracing::debug!("Registered engine route: /engine/{}", route_name);
         Ok(())
     }

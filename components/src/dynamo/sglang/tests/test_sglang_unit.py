@@ -551,7 +551,8 @@ def _cpu_engine_when_no_accelerator(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "reserved_path", ["control/start_profile", "update/model_taints"]
+    "reserved_path",
+    ["control/start_profile", "update/model_taints"],
 )
 def test_configured_engine_route_cannot_replace_built_in_route(reserved_path):
     handler = object.__new__(DecodeWorkerHandler)
@@ -606,10 +607,62 @@ def test_engine_generate_capability_registration_gate(
     )
 
 
-def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
+@pytest.mark.parametrize(
+    ("token", "listener", "conflict"),
+    [
+        (None, "system-listener", False),
+        ("operator-token", None, False),
+        ("operator-token\n", "system-listener", True),
+        ("operator-token", "system-listener", True),
+    ],
+)
+def test_configured_checksum_alias_conflicts_with_builtin_opt_in(
+    monkeypatch, token, listener, conflict
+):
+    monkeypatch.delenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", raising=False)
+    if token is not None:
+        monkeypatch.setenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", token)
     handler = object.__new__(DecodeWorkerHandler)
     handler.engine = SimpleNamespace(
         tokenizer_manager=SimpleNamespace(
+            check_weights=lambda: None,
+            pause_generation=lambda: None,
+            continue_generation=lambda: None,
+            release_memory_occupation=lambda: None,
+            resume_memory_occupation=lambda: None,
+        )
+    )
+    handler.generate_endpoint = object()
+    handler.config = SimpleNamespace(
+        dynamo_args=SimpleNamespace(
+            engine_routes=["control/weights_checker=check_weights:tm"]
+        )
+    )
+    runtime = Mock()
+    runtime.system_status_server_url.return_value = listener
+    if token == "operator-token\n":
+        runtime.register_engine_http_handler.side_effect = ValueError("invalid token")
+
+    if conflict:
+        with pytest.raises(
+            ValueError, match="collides with the authenticated checksum"
+        ):
+            handler.register_engine_routes(runtime)
+        runtime.register_engine_http_handler.assert_not_called()
+        runtime.register_engine_route.assert_not_called()
+    else:
+        handler.register_engine_routes(runtime)
+        assert "control/weights_checker" in {
+            call.args[0] for call in runtime.register_engine_route.call_args_list
+        }
+
+
+def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
+    monkeypatch.setenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", "operator-token")
+    handler = object.__new__(DecodeWorkerHandler)
+    handler.engine = SimpleNamespace(
+        tokenizer_manager=SimpleNamespace(
+            check_weights=AsyncMock(),
             pause_generation=lambda: None,
             continue_generation=lambda: None,
             release_memory_occupation=lambda: None,
@@ -623,8 +676,15 @@ def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
     taint_route_endpoints = []
 
     class Runtime:
+        def system_status_server_url(self):
+            return "system-listener"
+
         def register_engine_route(self, path, route_handler):
             registered_routes.append((path, route_handler))
+
+        def register_engine_http_handler(self, path, route_handler, *, bearer_token):
+            assert bearer_token == "operator-token"
+            self.register_engine_route(path, route_handler)
 
     runtime = Runtime()
     monkeypatch.setattr(
@@ -638,6 +698,7 @@ def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
 
     assert taint_route_endpoints == [(runtime, handler.generate_endpoint)]
     assert {path for path, _ in registered_routes} >= {
+        "control/weights_checker",
         "control/start_profile",
         "control/stop_profile",
         "pause_generation",
@@ -3430,6 +3491,7 @@ def warmup_startup(monkeypatch):
         )
         engine = _decode_warmup_engine(events)
         engine.server_args = server_args
+        engine.tokenizer_manager.check_weights = AsyncMock()
         config = SimpleNamespace(
             server_args=server_args,
             dynamo_args=sglang_args.DynamoConfig.from_cli_args(
@@ -3455,7 +3517,13 @@ def warmup_startup(monkeypatch):
             first_token_source=AsyncMock(),
             client=AsyncMock(),
         )
-        runtime = SimpleNamespace(endpoint=lambda name: endpoint)
+        runtime = SimpleNamespace(
+            endpoint=lambda name: endpoint,
+            system_status_server_url=lambda: "system-listener",
+            register_engine_http_handler=lambda path, handler, **kwargs: events.append(
+                ("route", path, handler)
+            ),
+        )
         monkeypatch.setattr(init_llm_mod.sgl, "Engine", lambda **kwargs: engine)
         if worker is not None:
             init = {
@@ -3489,6 +3557,39 @@ def warmup_startup(monkeypatch):
         return engine
 
     return events, start
+
+
+@pytest.mark.parametrize(
+    "mode, worker",
+    [
+        ("null", None),
+        ("decode", None),
+        ("prefill", None),
+        ("null", "embedding"),
+        ("null", "rerank"),
+    ],
+)
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_direct_workers_register_weights_checker(
+    warmup_startup, monkeypatch, mode, worker
+):
+    monkeypatch.setenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", "operator-token")
+    events, start = warmup_startup
+    engine = await start(mode, multimodal=worker is None, worker=worker)
+    routes = [event for event in events if event[0] == "route"]
+    (route,) = routes
+    assert route[1] == "control/weights_checker"
+    assert events.index(route) < events.index(("serve",))
+    manager = engine.tokenizer_manager
+    manager.check_weights.return_value = (
+        True,
+        "OK",
+        [{"checksums": {"x": "abc"}}],
+        "digest",
+    )
+    response = await route[2]({"method": "POST", "path": "", "body": {}})
+    assert response["body"]["per_engine_checksum"] == "digest"
 
 
 @pytest.mark.parametrize(

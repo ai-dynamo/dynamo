@@ -12,7 +12,7 @@ from abc import ABC, abstractmethod
 from typing import Any, AsyncIterator, Dict, Generic, Optional, Tuple, TypeVar
 
 import sglang as sgl
-from sglang.srt.managers.io_struct import ProfileReq
+from sglang.srt.managers.io_struct import CheckWeightsReqInput, ProfileReq
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 from dynamo._core import Context
@@ -46,7 +46,10 @@ from dynamo.sglang.args import Config
 from dynamo.sglang.capacity import kv_event_block_size
 from dynamo.sglang.drain import DrainConflict, WorkerDrain
 from dynamo.sglang.engine_generate import native_generate_payload
-from dynamo.sglang.engine_routes import resolve_configured_engine_routes
+from dynamo.sglang.engine_routes import (
+    register_weights_checker_route,
+    resolve_configured_engine_routes,
+)
 from dynamo.sglang.gateway import follow_pause_broadcasts
 from dynamo.sglang.publisher import DynamoSglangPublisher
 from dynamo.sglang.request_handlers.cancellation import CancellationMixin
@@ -998,6 +1001,13 @@ class BaseWorkerHandler(
                 for path, descriptor in _DEFAULT_NATIVE_ENGINE_ROUTES
                 if path not in configured_paths
             ],
+        )
+
+        register_weights_checker_route(
+            runtime,
+            self.engine.tokenizer_manager,
+            CheckWeightsReqInput,
+            configured_paths=configured_paths,
         )
 
         register_model_taint_route(runtime, self.generate_endpoint)

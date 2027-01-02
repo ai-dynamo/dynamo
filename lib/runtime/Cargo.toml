@@ -75,6 +75,7 @@ rustc-hash = "2.1.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+subtle = "2.6"
 rustls = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
